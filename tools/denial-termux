@@ -21,6 +21,10 @@ Commands:
   shell --engine DIR --out DIR
                      Assemble the Dart shell bundle from a staged engine view
   verify-bundle DIR  Verify the staged Dart shell bundle layout and ELFs
+  settings --sources DIR --out DIR
+                     Cross-build Settings and stage it with its assets
+  verify-settings DIR
+                     Verify the staged Settings binary, ELFs and assets
 
 Environment:
   DENIAL_TERMUX_ROOT Directory holding packaging/termux and settings
@@ -158,6 +162,109 @@ verify_bundle_dir() {
     "$dir/lib/libflutter_engine.so" "bundle libflutter_engine.so"
 }
 
+prepare_settings_sources() {
+  local sources="$1"
+  local name="$2"
+  local repo="$3"
+  local revision="$4"
+  local checkout
+
+  [[ "$revision" =~ ^[0-9a-f]{40}$ ]] \
+    || die "settings lock revision is not a commit for $name: $revision"
+  checkout="$sources/$name"
+  install -d -m 0755 "$sources"
+  if [[ ! -d "$checkout/.git" ]]; then
+    rm -rf --one-file-system -- "$checkout"
+    git init --quiet "$checkout"
+    git -C "$checkout" remote add origin "$repo"
+  fi
+  if [[ "$(git -C "$checkout" remote get-url origin 2>/dev/null || true)" != "$repo" ]]; then
+    git -C "$checkout" remote set-url origin "$repo"
+  fi
+  if ! git -C "$checkout" cat-file -e "$revision^{commit}" 2>/dev/null; then
+    git -C "$checkout" fetch --quiet --no-tags --depth=1 origin "$revision" \
+      || git -C "$checkout" fetch --quiet --no-tags origin "$revision"
+  fi
+  git -C "$checkout" checkout --quiet --force --detach "$revision"
+  git -C "$checkout" reset --hard --quiet "$revision"
+  git -C "$checkout" clean --quiet -ffd
+}
+
+apply_settings_patches() {
+  local sources="$1"
+  local patch name target
+  local -a patches=()
+
+  if [[ -d "$ROOT/packaging/termux/patches/settings" ]]; then
+    while IFS= read -r patch; do
+      patches+=("$patch")
+    done < <(find "$ROOT/packaging/termux/patches/settings" \
+      -maxdepth 1 -type f -name '*.patch' | sort)
+  fi
+  if ((${#patches[@]} > 0)); then
+    for patch in "${patches[@]}"; do
+      name="$(basename -- "$patch")"
+      case "$name" in
+        denial-apps-*.patch)
+          target="$sources/denial-apps"
+          ;;
+        gpui-*.patch)
+          target="$sources/gpui"
+          ;;
+        *)
+          if grep -Eq '^(diff --git a/|--- a/)(apps|libraries)/' "$patch"; then
+            target="$sources/denial-apps"
+          elif grep -Eq '^(diff --git a/|--- a/)(crates/|Cargo\.toml|rust-toolchain\.toml)' "$patch"; then
+            target="$sources/gpui"
+          else
+            die "cannot determine repository for settings patch: $name"
+          fi
+          ;;
+      esac
+      git -C "$target" apply --check "$patch" \
+        || die "Termux settings patch does not apply: $name"
+      git -C "$target" apply "$patch"
+    done
+  fi
+}
+
+verify_settings_assets() {
+  local dir="$1"
+  local asset
+  local required=(
+    applications/org.denialwm.Settings.desktop
+    applications/org.denialwm.Welcome.desktop
+    icons/hicolor/512x512/apps/org.denialwm.Settings.png
+    icons/hicolor/512x512/apps/org.denialwm.Settings-dark.png
+    licenses/denial/settings/LICENSE.md
+    licenses/denial/settings/README.md
+    licenses/denial/settings/LICENSES/Apache-2.0.txt
+    licenses/denial/settings/LICENSES/GPL-3.0-only.txt
+    denial/settings/SOURCE_LOCK.json
+  )
+
+  for asset in "${required[@]}"; do
+    [[ -f "$dir/assets/usr/share/$asset" ]] \
+      || die "missing Settings asset: $dir/assets/usr/share/$asset"
+  done
+}
+
+verify_settings_dir() {
+  local dir="$1"
+  local binary="$dir/denial-settings"
+  local interpreter
+
+  [[ -f "$binary" ]] || die "missing Settings binary: $binary"
+  [[ -x "$binary" ]] || die "Settings binary is not executable: $binary"
+  verify_aarch64_bionic_elf "$binary" "Settings binary"
+  interpreter="$(readelf -l "$binary" 2>/dev/null \
+    | sed -n 's/.*Requesting program interpreter: \(.*\)]/\1/p')"
+  if [[ -n "$interpreter" && "$interpreter" != "/system/bin/linker64" ]]; then
+    die "Settings binary interpreter is $interpreter, expected /system/bin/linker64: $binary"
+  fi
+  verify_settings_assets "$dir"
+}
+
 rust_command() {
   local out=""
   local sysroot
@@ -284,6 +391,244 @@ rust_command() {
     install -m 0755 -- "$source" "$staging/$binary"
   done
 
+  rm -rf --one-file-system -- "$out"
+  mv -- "$staging" "$out"
+  trap - EXIT
+}
+
+settings_command() {
+  local sources=""
+  local out=""
+  local lock_entries
+  local name
+  local repo
+  local revision
+  local sysroot
+  local ndk
+  local toolchain
+  local clang
+  local clangxx
+  local ar
+  local target_dir
+  local rustflags
+  local previous_rustflags
+  local apps
+  local built
+  local parent
+  local base
+  local staging
+  local share
+
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --sources)
+        [[ $# -ge 2 ]] || die "--sources requires DIR"
+        sources="$2"
+        shift 2
+        ;;
+      --sources=*)
+        sources="${1#--sources=}"
+        shift
+        ;;
+      --out)
+        [[ $# -ge 2 ]] || die "--out requires DIR"
+        out="$2"
+        shift 2
+        ;;
+      --out=*)
+        out="${1#--out=}"
+        shift
+        ;;
+      -h | --help)
+        usage
+        return 0
+        ;;
+      *)
+        die "unknown settings option: $1"
+        ;;
+    esac
+  done
+  [[ -n "$sources" ]] || die "settings requires --sources DIR"
+  [[ -n "$out" ]] || die "settings requires --out DIR"
+  out="${out%/}"
+  [[ -n "$out" && "$out" != "/" ]] || die "refusing settings output path: $out"
+
+  command -v cargo >/dev/null 2>&1 || die "missing required command: cargo"
+  command -v git >/dev/null 2>&1 || die "missing required command: git"
+
+  if [[ -n "${DENIAL_TERMUX_SYSROOT:-}" ]]; then
+    sysroot="$DENIAL_TERMUX_SYSROOT"
+    [[ -d "$sysroot/usr/include" ]] \
+      || die "DENIAL_TERMUX_SYSROOT is not a Termux sysroot: $sysroot"
+  else
+    CACHE_ROOT="${DENIAL_TERMUX_CACHE_ROOT:-${XDG_CACHE_HOME:-${HOME:?HOME is required}/.cache}/denial/termux}"
+    sysroot="$CACHE_ROOT/sysroot"
+    if [[ ! -d "$sysroot/usr/include" ]]; then
+      "$TOOL" sysroot --out "$sysroot"
+    fi
+    [[ -d "$sysroot/usr/include" ]] \
+      || die "DENIAL_TERMUX_SYSROOT is not a Termux sysroot: $sysroot"
+  fi
+
+  ndk="${DENIAL_TERMUX_NDK:-${ANDROID_NDK:-${ANDROID_NDK_HOME:-${ANDROID_NDK_ROOT:-}}}}"
+  [[ -n "$ndk" && -d "$ndk" ]] \
+    || die "Android NDK not found; set ANDROID_NDK to NDK r30"
+  toolchain="$ndk/toolchains/llvm/prebuilt/linux-x86_64"
+  [[ -x "$toolchain/bin/clang" && -x "$toolchain/bin/clang++" ]] \
+    || die "Android NDK toolchain is missing clang: $toolchain"
+  clang="$toolchain/bin/aarch64-linux-android26-clang"
+  clangxx="$toolchain/bin/aarch64-linux-android26-clang++"
+  ar="$toolchain/bin/llvm-ar"
+  [[ -x "$clang" ]] \
+    || die "Android NDK toolchain is missing aarch64-linux-android26-clang: $toolchain"
+  [[ -x "$clangxx" ]] \
+    || die "Android NDK toolchain is missing aarch64-linux-android26-clang++: $toolchain"
+  [[ -x "$ar" ]] \
+    || die "Android NDK toolchain is missing llvm-ar: $toolchain"
+
+  if command -v rustup >/dev/null 2>&1; then
+    if ! rustup target list --installed 2>/dev/null | grep -qx aarch64-linux-android; then
+      rustup target add aarch64-linux-android
+    fi
+  fi
+
+  install -d -m 0755 "$sources"
+  sources="$(cd -- "$sources" && pwd)"
+
+  lock_entries="$(python3 - "$ROOT" <<'PY'
+import json
+import pathlib
+import sys
+
+root = pathlib.Path(sys.argv[1])
+
+
+def read_lock(path: pathlib.Path, label: str) -> dict:
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as error:
+        sys.stderr.write(f"denial-termux: cannot read {label}: {error}\n")
+        raise SystemExit(1)
+
+
+lock = read_lock(root / "settings" / "SOURCE_LOCK.json", "settings source lock")
+bionic = read_lock(
+    root / "packaging" / "termux" / "source-lock.json", "source lock"
+)
+override = bionic.get("settings") or {}
+if not isinstance(override, dict):
+    sys.stderr.write(
+        "denial-termux: bionic settings override must be an object\n"
+    )
+    raise SystemExit(1)
+for key, name in (("denial_apps", "denial-apps"), ("gpui", "gpui")):
+    entry = dict(lock.get(key) or {})
+    extra = override.get(key) or override.get(name) or {}
+    if not isinstance(extra, dict):
+        sys.stderr.write(
+            f"denial-termux: bionic settings override for {key} must be an object\n"
+        )
+        raise SystemExit(1)
+    for field in ("repository", "revision"):
+        if field in extra:
+            entry[field] = extra[field]
+    repo = entry.get("repository")
+    revision = entry.get("revision")
+    if not isinstance(repo, str) or not repo:
+        sys.stderr.write(
+            f"denial-termux: settings source lock has no repository for {key}\n"
+        )
+        raise SystemExit(1)
+    if not isinstance(revision, str) or not revision:
+        sys.stderr.write(
+            f"denial-termux: settings source lock has no revision for {key}\n"
+        )
+        raise SystemExit(1)
+    print(f"{name}\t{repo}\t{revision}")
+PY
+)" || die "cannot read settings source lock"
+
+  while IFS=$'\t' read -r name repo revision; do
+    [[ -n "$name" ]] || continue
+    prepare_settings_sources "$sources" "$name" "$repo" "$revision"
+  done <<<"$lock_entries"
+  apply_settings_patches "$sources"
+
+  target_dir="${CARGO_TARGET_DIR:-$sources/target}"
+  if [[ "$target_dir" != /* ]]; then
+    target_dir="$PWD/$target_dir"
+  fi
+  export CARGO_TARGET_DIR="$target_dir"
+
+  export CC_aarch64_linux_android="$clang"
+  export CXX_aarch64_linux_android="$clangxx"
+  export AR_aarch64_linux_android="$ar"
+  export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$clang"
+  export PKG_CONFIG_ALLOW_CROSS=1
+  export PKG_CONFIG_SYSROOT_DIR="$sysroot"
+  export PKG_CONFIG_LIBDIR="$sysroot/usr/lib/pkgconfig:$sysroot/usr/share/pkgconfig"
+
+  previous_rustflags="${CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS:-}"
+  rustflags="-C link-arg=-L$sysroot/usr/lib -C link-arg=-Wl,-rpath-link,$sysroot/usr/lib"
+  if [[ -n "$previous_rustflags" ]]; then
+    rustflags+=" $previous_rustflags"
+  fi
+  export CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS="$rustflags"
+
+  (
+    cd "$sources/denial-apps/apps/settings"
+    cargo build --release --locked -p settings --target aarch64-linux-android
+  )
+
+  apps="$sources/denial-apps"
+  built="$target_dir/aarch64-linux-android/release/settings"
+  [[ -f "$built" ]] || die "missing built Settings binary: $built"
+  verify_aarch64_bionic_elf "$built" "Settings binary"
+
+  [[ -f "$apps/apps/settings/org.denialwm.Settings.png" ]] \
+    || die "missing Settings icon: $apps/apps/settings/org.denialwm.Settings.png"
+  [[ -f "$apps/apps/settings/org.denialwm.Settings-dark.png" ]] \
+    || die "missing Settings icon: $apps/apps/settings/org.denialwm.Settings-dark.png"
+
+  parent="$(dirname -- "$out")"
+  base="$(basename -- "$out")"
+  install -d -m 0755 "$parent"
+  SETTINGS_STAGING="$(mktemp -d -- "$parent/.${base}.XXXXXX")"
+  staging="$SETTINGS_STAGING"
+  cleanup_settings_staging() {
+    if [[ -n "${SETTINGS_STAGING:-}" ]]; then
+      rm -rf --one-file-system -- "$SETTINGS_STAGING"
+    fi
+  }
+  trap cleanup_settings_staging EXIT
+
+  install -m 0755 -- "$built" "$staging/denial-settings"
+  share="$staging/assets/usr/share"
+  install -d -m 0755 \
+    "$share/applications" \
+    "$share/icons/hicolor/512x512/apps" \
+    "$share/licenses/denial/settings/LICENSES" \
+    "$share/denial/settings"
+  install -m 0644 -- "$ROOT/settings/org.denialwm.Settings.desktop" \
+    "$share/applications/org.denialwm.Settings.desktop"
+  install -m 0644 -- "$ROOT/settings/org.denialwm.Welcome.desktop" \
+    "$share/applications/org.denialwm.Welcome.desktop"
+  install -m 0644 -- "$apps/apps/settings/org.denialwm.Settings.png" \
+    "$share/icons/hicolor/512x512/apps/org.denialwm.Settings.png"
+  install -m 0644 -- "$apps/apps/settings/org.denialwm.Settings-dark.png" \
+    "$share/icons/hicolor/512x512/apps/org.denialwm.Settings-dark.png"
+  install -m 0644 -- "$apps/LICENSE.md" \
+    "$share/licenses/denial/settings/LICENSE.md"
+  install -m 0644 -- "$apps/README.md" \
+    "$share/licenses/denial/settings/README.md"
+  install -m 0644 -- "$apps/LICENSES/Apache-2.0.txt" \
+    "$share/licenses/denial/settings/LICENSES/Apache-2.0.txt"
+  install -m 0644 -- "$apps/LICENSES/GPL-3.0-only.txt" \
+    "$share/licenses/denial/settings/LICENSES/GPL-3.0-only.txt"
+  install -m 0644 -- "$ROOT/settings/SOURCE_LOCK.json" \
+    "$share/denial/settings/SOURCE_LOCK.json"
+
+  verify_settings_dir "$staging"
   rm -rf --one-file-system -- "$out"
   mv -- "$staging" "$out"
   trap - EXIT
@@ -1114,6 +1459,13 @@ shell)
 verify-bundle)
   [[ $# -eq 1 ]] || die "usage: denial-termux verify-bundle DIR"
   verify_bundle_dir "$1"
+  ;;
+verify-settings)
+  [[ $# -eq 1 ]] || die "usage: denial-termux verify-settings DIR"
+  verify_settings_dir "$1"
+  ;;
+settings)
+  settings_command "$@"
   ;;
 -h | --help | help)
   usage

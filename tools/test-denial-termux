@@ -758,7 +758,13 @@ class DenialTermuxTest(unittest.TestCase):
         toolchain = ndk / "toolchains" / "llvm" / "prebuilt" / "linux-x86_64"
         bin_dir = toolchain / "bin"
         bin_dir.mkdir(parents=True)
-        for name in ("clang", "clang++", "llvm-ar", "aarch64-linux-android26-clang"):
+        for name in (
+            "clang",
+            "clang++",
+            "llvm-ar",
+            "aarch64-linux-android26-clang",
+            "aarch64-linux-android26-clang++",
+        ):
             path = bin_dir / name
             path.write_text("#!/bin/sh\nexit 0\n")
             path.chmod(0o755)
@@ -956,6 +962,490 @@ class DenialTermuxTest(unittest.TestCase):
         result, *_ = self.run_rust_build(ndk=self.tempdir())
         self.assertNotEqual(result.returncode, 0, result.stdout)
         self.assertIn("ndk", result.stderr.lower())
+
+    SETTINGS_REQUIRED_ASSETS = (
+        "applications/org.denialwm.Settings.desktop",
+        "applications/org.denialwm.Welcome.desktop",
+        "icons/hicolor/512x512/apps/org.denialwm.Settings.png",
+        "icons/hicolor/512x512/apps/org.denialwm.Settings-dark.png",
+        "licenses/denial/settings/LICENSE.md",
+        "licenses/denial/settings/README.md",
+        "licenses/denial/settings/LICENSES/Apache-2.0.txt",
+        "licenses/denial/settings/LICENSES/GPL-3.0-only.txt",
+        "denial/settings/SOURCE_LOCK.json",
+    )
+
+    @unittest.skipUnless(shutil.which("clang"), "clang is required")
+    def build_settings_binary(
+        self, output, target="aarch64-linux-android26", linker=None
+    ):
+        source = output.parent / "settings-main.c"
+        source.write_text("void _start(void) {}\n")
+        args = [
+            "clang",
+            f"--target={target}",
+            "-fPIE",
+            "-pie",
+            "-nostdlib",
+            "-Wl,-e,_start",
+        ]
+        if linker is not None:
+            args.append(f"-Wl,--dynamic-linker={linker}")
+        args.extend(["-o", str(output), str(source)])
+        subprocess.run(args, check=True, capture_output=True, text=True)
+        output.chmod(0o755)
+
+    def write_settings_assets(self, root, missing=None):
+        for relative in self.SETTINGS_REQUIRED_ASSETS:
+            if relative == missing:
+                continue
+            path = root / "assets" / "usr" / "share" / relative
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(f"{relative}\n")
+
+    @unittest.skipUnless(shutil.which("clang"), "clang is required")
+    def make_settings_dir(self):
+        root = self.tempdir() / "settings"
+        root.mkdir()
+        self.build_settings_binary(root / "denial-settings")
+        self.write_settings_assets(root)
+        return root
+
+    @unittest.skipUnless(shutil.which("clang"), "clang is required")
+    def test_verify_settings_accepts_complete_bionic_settings(self):
+        root = self.make_settings_dir()
+        result = run_tool("verify-settings", str(root))
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    @unittest.skipUnless(shutil.which("clang"), "clang is required")
+    def test_verify_settings_accepts_binary_without_interpreter(self):
+        root = self.make_settings_dir()
+        self.build_engine_so(root / "denial-settings", ["settings_main"])
+        (root / "denial-settings").chmod(0o755)
+        result = run_tool("verify-settings", str(root))
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    @unittest.skipUnless(shutil.which("clang"), "clang is required")
+    def test_verify_settings_rejects_missing_binary(self):
+        root = self.make_settings_dir()
+        (root / "denial-settings").unlink()
+        result = run_tool("verify-settings", str(root))
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn("denial-settings", result.stderr)
+
+    @unittest.skipUnless(shutil.which("clang"), "clang is required")
+    def test_verify_settings_rejects_wrong_architecture(self):
+        root = self.make_settings_dir()
+        self.build_settings_binary(
+            root / "denial-settings", target="x86_64-linux-android26"
+        )
+        result = run_tool("verify-settings", str(root))
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn("AArch64", result.stderr)
+
+    @unittest.skipUnless(shutil.which("clang"), "clang is required")
+    def test_verify_settings_rejects_glibc_needed_library(self):
+        root = self.make_settings_dir()
+        self.build_glibc_so(root / "denial-settings")
+        result = run_tool("verify-settings", str(root))
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn("libc.so.6", result.stderr)
+
+    @unittest.skipUnless(shutil.which("clang"), "clang is required")
+    def test_verify_settings_rejects_glibc_interpreter(self):
+        root = self.make_settings_dir()
+        self.build_settings_binary(
+            root / "denial-settings", linker="/lib/ld-linux-aarch64.so.1"
+        )
+        result = run_tool("verify-settings", str(root))
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn("/system/bin/linker64", result.stderr)
+
+    @unittest.skipUnless(shutil.which("clang"), "clang is required")
+    def test_verify_settings_rejects_missing_assets(self):
+        for missing in self.SETTINGS_REQUIRED_ASSETS:
+            with self.subTest(missing=missing):
+                root = self.make_settings_dir()
+                (root / "assets" / "usr" / "share" / missing).unlink()
+                result = run_tool("verify-settings", str(root))
+                self.assertNotEqual(result.returncode, 0, result.stdout)
+                self.assertIn(missing, result.stderr)
+
+    @unittest.skipUnless(
+        shutil.which("clang") and shutil.which("git"),
+        "clang and git are required",
+    )
+    def make_settings_source_repo(self, name, files):
+        repo = self.tempdir() / name
+        for relative, content in files.items():
+            path = repo / relative
+            path.parent.mkdir(parents=True, exist_ok=True)
+            if isinstance(content, bytes):
+                path.write_bytes(content)
+            else:
+                path.write_text(content)
+        subprocess.run(["git", "init", "--quiet", str(repo)], check=True)
+        subprocess.run(["git", "-C", str(repo), "add", "."], check=True)
+        subprocess.run(
+            [
+                "git",
+                "-C",
+                str(repo),
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.com",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "--quiet",
+                "-m",
+                "test",
+            ],
+            check=True,
+        )
+        revision = subprocess.run(
+            ["git", "-C", str(repo), "rev-parse", "HEAD"],
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout.strip()
+        return repo, revision
+
+    def make_fake_settings_cargo(self, binary):
+        tools = self.tempdir()
+        bin_dir = tools / "bin"
+        bin_dir.mkdir()
+        cargo_log = tools / "cargo.log"
+        rustup_log = tools / "rustup.log"
+        cargo = bin_dir / "cargo"
+        cargo.write_text(
+            "#!/usr/bin/env bash\n"
+            "set -euo pipefail\n"
+            f'printf "ARGS %s\\n" "$*" >> {shlex.quote(str(cargo_log))}\n'
+            f'printf "PWD %s\\n" "$PWD" >> {shlex.quote(str(cargo_log))}\n'
+            f'printf "MAIN %s\\n" "$(cat apps/settings/src/main.rs 2>/dev/null || cat src/main.rs)" >> {shlex.quote(str(cargo_log))}\n'
+            f'printf "GPUI %s\\n" "$(cat ../../../gpui/crates/gpui/src/lib.rs)" >> {shlex.quote(str(cargo_log))}\n'
+            "for name in \\\n"
+            "  CC_aarch64_linux_android \\\n"
+            "  CXX_aarch64_linux_android \\\n"
+            "  AR_aarch64_linux_android \\\n"
+            "  CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER \\\n"
+            "  PKG_CONFIG_ALLOW_CROSS \\\n"
+            "  PKG_CONFIG_SYSROOT_DIR \\\n"
+            "  PKG_CONFIG_LIBDIR \\\n"
+            "  CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS; do\n"
+            f'  printf "ENV %s=%s\\n" "$name" "${{!name-}}" >> {shlex.quote(str(cargo_log))}\n'
+            "done\n"
+            'target="$CARGO_TARGET_DIR/aarch64-linux-android/release"\n'
+            'mkdir -p "$target"\n'
+            f'cp {shlex.quote(str(binary))} "$target/settings"\n'
+        )
+        cargo.chmod(0o755)
+        rustup = bin_dir / "rustup"
+        rustup.write_text(
+            "#!/usr/bin/env bash\n"
+            "set -euo pipefail\n"
+            f'printf "%s\\n" "$*" >> {shlex.quote(str(rustup_log))}\n'
+            'if [[ "$1" == "target" && "$2" == "list" && "$3" == "--installed" ]]; then\n'
+            "  echo x86_64-unknown-linux-gnu\n"
+            "  exit 0\n"
+            "fi\n"
+            'if [[ "$1" == "target" && "$2" == "add" && "$3" == "aarch64-linux-android" ]]; then\n'
+            "  exit 0\n"
+            "fi\n"
+            'echo "unexpected rustup invocation: $*" >&2\n'
+            "exit 1\n"
+        )
+        rustup.chmod(0o755)
+        return bin_dir, cargo_log, rustup_log
+
+    @unittest.skipUnless(
+        shutil.which("clang") and shutil.which("git"),
+        "clang and git are required",
+    )
+    def run_settings_build(self, use_bionic_override=False, bad_patch=False):
+        root = self.make_root()
+        for desktop in (
+            "org.denialwm.Settings.desktop",
+            "org.denialwm.Welcome.desktop",
+        ):
+            shutil.copy(ROOT / "settings" / desktop, root / "settings" / desktop)
+        fixture_dir = self.tempdir()
+        binary = fixture_dir / "settings-elf"
+        self.build_settings_binary(binary)
+        apps_repo, apps_rev = self.make_settings_source_repo(
+            "denial-apps-upstream",
+            {
+                "Cargo.toml": "[workspace]\n",
+                "LICENSE.md": "apps license\n",
+                "README.md": "apps readme\n",
+                "LICENSES/Apache-2.0.txt": "apache\n",
+                "LICENSES/GPL-3.0-only.txt": "gpl\n",
+                "apps/settings/src/main.rs": 'fn main() { println!("base"); }\n',
+                "apps/settings/org.denialwm.Settings.png": b"png\n",
+                "apps/settings/org.denialwm.Settings-dark.png": b"dark png\n",
+            },
+        )
+        gpui_repo, gpui_rev = self.make_settings_source_repo(
+            "gpui-upstream",
+            {
+                "Cargo.toml": "[workspace]\n",
+                "crates/gpui/src/lib.rs": 'pub fn value() -> &\'static str { "base" }\n',
+            },
+        )
+        settings_lock = {
+            "schema_version": 1,
+            "denial_apps": {
+                "repository": f"file://{apps_repo}",
+                "branch": "main",
+                "revision": apps_rev,
+            },
+            "gpui": {
+                "repository": f"file://{gpui_repo}",
+                "branch": "main",
+                "revision": gpui_rev,
+            },
+        }
+        if use_bionic_override:
+            missing_rev = "0" * 40
+            (root / "settings" / "SOURCE_LOCK.json").write_text(
+                json.dumps(
+                    {
+                        **settings_lock,
+                        "denial_apps": {
+                            **settings_lock["denial_apps"],
+                            "revision": missing_rev,
+                        },
+                        "gpui": {
+                            **settings_lock["gpui"],
+                            "revision": missing_rev,
+                        },
+                    },
+                    indent=2,
+                )
+                + "\n"
+            )
+            source_lock = json.loads(
+                (root / "packaging" / "termux" / "source-lock.json").read_text()
+            )
+            source_lock["settings"] = {
+                "denial_apps": {
+                    "repository": f"file://{apps_repo}",
+                    "revision": apps_rev,
+                },
+                "gpui": {
+                    "repository": f"file://{gpui_repo}",
+                    "revision": gpui_rev,
+                },
+            }
+            (root / "packaging" / "termux" / "source-lock.json").write_text(
+                json.dumps(source_lock, indent=2) + "\n"
+            )
+        else:
+            (root / "settings" / "SOURCE_LOCK.json").write_text(
+                json.dumps(settings_lock, indent=2) + "\n"
+            )
+
+        patch_dir = root / "packaging" / "termux" / "patches" / "settings"
+        (patch_dir / "denial-apps-0001-main.patch").write_text(
+            "--- a/apps/settings/src/main.rs\n"
+            "+++ b/apps/settings/src/main.rs\n"
+            "@@ -1 +1 @@\n"
+            '-fn main() { println!("base"); }\n'
+            '+fn main() { println!("one"); }\n'
+        )
+        (patch_dir / "denial-apps-0002-main.patch").write_text(
+            "--- a/apps/settings/src/main.rs\n"
+            "+++ b/apps/settings/src/main.rs\n"
+            "@@ -1 +1 @@\n"
+            + ('-fn main() { println!("missing"); }\n' if bad_patch else '-fn main() { println!("one"); }\n')
+            + '+fn main() { println!("two"); }\n'
+        )
+        (patch_dir / "gpui-0001-android.patch").write_text(
+            "--- a/crates/gpui/src/lib.rs\n"
+            "+++ b/crates/gpui/src/lib.rs\n"
+            "@@ -1 +1 @@\n"
+            "-pub fn value() -> &'static str { \"base\" }\n"
+            "+pub fn value() -> &'static str { \"android\" }\n"
+        )
+
+        sources = self.tempdir() / "sources"
+        ndk, _ = self.make_fake_ndk()
+        sysroot = self.make_fake_sysroot()
+        bin_dir, cargo_log, rustup_log = self.make_fake_settings_cargo(binary)
+        target_dir = self.tempdir() / "cargo-target"
+        out = self.tempdir() / "settings"
+        env_extra = {
+            "PATH": f"{bin_dir}:{os.environ['PATH']}",
+            "DENIAL_TERMUX_SYSROOT": str(sysroot),
+            "DENIAL_TERMUX_NDK": str(ndk),
+            "CARGO_TARGET_DIR": str(target_dir),
+        }
+        result = run_tool(
+            "settings",
+            "--sources",
+            str(sources),
+            "--out",
+            str(out),
+            root=root,
+            env_extra=env_extra,
+        )
+        return (
+            result,
+            out,
+            sources,
+            root,
+            binary,
+            cargo_log,
+            rustup_log,
+            sysroot,
+            ndk,
+        )
+
+    @unittest.skipUnless(
+        shutil.which("clang") and shutil.which("git"),
+        "clang and git are required",
+    )
+    def test_settings_cross_builds_applies_patches_and_stages_assets(self):
+        (
+            result,
+            out,
+            sources,
+            root,
+            binary,
+            cargo_log,
+            rustup_log,
+            sysroot,
+            ndk,
+        ) = self.run_settings_build()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stderr, "")
+        self.assertTrue((out / "denial-settings").is_file())
+        self.assertTrue(os.access(out / "denial-settings", os.X_OK))
+        self.assertEqual(
+            (out / "denial-settings").read_bytes(), binary.read_bytes()
+        )
+        for relative in self.SETTINGS_REQUIRED_ASSETS:
+            path = out / "assets" / "usr" / "share" / relative
+            self.assertTrue(path.is_file(), path)
+        self.assertEqual(
+            (
+                out
+                / "assets"
+                / "usr"
+                / "share"
+                / "licenses"
+                / "denial"
+                / "settings"
+                / "LICENSE.md"
+            ).read_text(),
+            "apps license\n",
+        )
+        self.assertEqual(
+            (
+                out
+                / "assets"
+                / "usr"
+                / "share"
+                / "denial"
+                / "settings"
+                / "SOURCE_LOCK.json"
+            ).read_text(),
+            (root / "settings" / "SOURCE_LOCK.json").read_text(),
+        )
+        verified = run_tool("verify-settings", str(out))
+        self.assertEqual(verified.returncode, 0, verified.stderr)
+
+        lines = cargo_log.read_text().splitlines()
+        args = next(line[len("ARGS "):] for line in lines if line.startswith("ARGS "))
+        for flag in (
+            "build",
+            "--release",
+            "--locked",
+            "-p settings",
+            "--target aarch64-linux-android",
+        ):
+            self.assertIn(flag, args)
+        self.assertNotIn("-p polkit", args)
+        self.assertNotIn("denial-plugins", args)
+        self.assertIn(
+            f"PWD {sources / 'denial-apps' / 'apps' / 'settings'}", lines
+        )
+        self.assertIn(
+            'MAIN fn main() { println!("two"); }', lines
+        )
+        self.assertIn(
+            "GPUI pub fn value() -> &'static str { \"android\" }", lines
+        )
+        self.assertEqual(
+            (sources / "denial-apps" / "apps" / "settings" / "src" / "main.rs")
+            .read_text()
+            .strip(),
+            'fn main() { println!("two"); }',
+        )
+        self.assertEqual(
+            (sources / "gpui" / "crates" / "gpui" / "src" / "lib.rs")
+            .read_text()
+            .strip(),
+            'pub fn value() -> &\'static str { "android" }',
+        )
+
+        toolchain_bin = (
+            ndk / "toolchains" / "llvm" / "prebuilt" / "linux-x86_64" / "bin"
+        )
+        env = {
+            line[len("ENV "):].split("=", 1)[0]: line[len("ENV "):].split("=", 1)[1]
+            for line in lines
+            if line.startswith("ENV ")
+        }
+        self.assertEqual(
+            env["CC_aarch64_linux_android"],
+            str(toolchain_bin / "aarch64-linux-android26-clang"),
+        )
+        self.assertEqual(
+            env["CXX_aarch64_linux_android"],
+            str(toolchain_bin / "aarch64-linux-android26-clang++"),
+        )
+        self.assertEqual(
+            env["AR_aarch64_linux_android"], str(toolchain_bin / "llvm-ar")
+        )
+        self.assertEqual(
+            env["CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER"],
+            str(toolchain_bin / "aarch64-linux-android26-clang"),
+        )
+        self.assertEqual(env["PKG_CONFIG_ALLOW_CROSS"], "1")
+        self.assertEqual(env["PKG_CONFIG_SYSROOT_DIR"], str(sysroot))
+        self.assertEqual(
+            env["PKG_CONFIG_LIBDIR"],
+            f"{sysroot}/usr/lib/pkgconfig:{sysroot}/usr/share/pkgconfig",
+        )
+        self.assertIn(
+            f"-L{sysroot}/usr/lib",
+            env["CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS"],
+        )
+        rustup_invocations = rustup_log.read_text().splitlines()
+        self.assertIn("target list --installed", rustup_invocations)
+        self.assertIn("target add aarch64-linux-android", rustup_invocations)
+
+    @unittest.skipUnless(
+        shutil.which("clang") and shutil.which("git"),
+        "clang and git are required",
+    )
+    def test_settings_uses_bionic_source_lock_override(self):
+        result, out, *_ = self.run_settings_build(use_bionic_override=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue((out / "denial-settings").is_file())
+
+    @unittest.skipUnless(
+        shutil.which("clang") and shutil.which("git"),
+        "clang and git are required",
+    )
+    def test_settings_rejects_unapplicable_patch(self):
+        result, out, *_ = self.run_settings_build(bad_patch=True)
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn("denial-apps-0002-main.patch", result.stderr)
+        self.assertFalse(out.exists())
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -298,3 +298,96 @@ jobs:
           path: ${{ runner.temp }}/rust-artifact
           if-no-files-found: error
           retention-days: 14
+
+  settings:
+    name: Cross-build Termux bionic Settings
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    env:
+      DENIAL_TERMUX_SYSROOT: ${{ runner.temp }}/termux-sysroot
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install Settings build dependencies
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends binutils curl git pkg-config unzip
+          channel="$(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml)"
+          test -n "$channel"
+          rustup toolchain install "$channel" --profile minimal --target aarch64-linux-android
+          rustup default "$channel"
+
+      - name: Install Android NDK r30
+        run: |
+          set -euo pipefail
+          ndk_dir="$RUNNER_TEMP/android-ndk-r30"
+          if [[ ! -x "$ndk_dir/toolchains/llvm/prebuilt/linux-x86_64/bin/clang" ]]; then
+            curl -fsSL -o "$RUNNER_TEMP/android-ndk-r30-linux.zip" \
+              https://dl.google.com/android/repository/android-ndk-r30-linux.zip
+            echo "5107f898313790e449e87eee2183d9a20602dee9  $RUNNER_TEMP/android-ndk-r30-linux.zip" | sha1sum -c -
+            unzip -q "$RUNNER_TEMP/android-ndk-r30-linux.zip" -d "$RUNNER_TEMP"
+            rm -f "$RUNNER_TEMP/android-ndk-r30-linux.zip"
+          fi
+          if [[ ! -d "$ndk_dir" ]]; then
+            ndk_dir="$(find "$RUNNER_TEMP" -mindepth 1 -maxdepth 1 -type d -name 'android-ndk-*' | head -n 1)"
+          fi
+          test -x "$ndk_dir/toolchains/llvm/prebuilt/linux-x86_64/bin/clang"
+          echo "ANDROID_NDK=$ndk_dir" >> "$GITHUB_ENV"
+
+      - name: Provision Termux sysroot
+        run: tools/denial-termux sysroot --out "$DENIAL_TERMUX_SYSROOT"
+
+      - name: Build Termux bionic Settings
+        run: |
+          set -euo pipefail
+          tools/denial-termux settings \
+            --sources "$RUNNER_TEMP/settings-sources" \
+            --out "$RUNNER_TEMP/settings"
+
+      - name: Verify Settings artifacts
+        run: |
+          set -euo pipefail
+          tools/denial-termux verify-settings "$RUNNER_TEMP/settings"
+          binary="$RUNNER_TEMP/settings/denial-settings"
+          test -x "$binary"
+          readelf -h "$binary" | grep -Eq 'Class:[[:space:]]+ELF64'
+          readelf -h "$binary" | grep -Eq 'Machine:[[:space:]]+AArch64'
+          if readelf -d "$binary" | grep -Fq '[libc.so.6'; then
+            echo "denial-settings depends on glibc" >&2
+            exit 1
+          fi
+          interpreter="$(readelf -l "$binary" | sed -n 's/.*Requesting program interpreter: \(.*\)]/\1/p')"
+          if [[ -n "$interpreter" && "$interpreter" != "/system/bin/linker64" ]]; then
+            echo "denial-settings interpreter is $interpreter, expected /system/bin/linker64" >&2
+            exit 1
+          fi
+          for path in \
+            assets/usr/share/applications/org.denialwm.Settings.desktop \
+            assets/usr/share/applications/org.denialwm.Welcome.desktop \
+            assets/usr/share/icons/hicolor/512x512/apps/org.denialwm.Settings.png \
+            assets/usr/share/icons/hicolor/512x512/apps/org.denialwm.Settings-dark.png \
+            assets/usr/share/licenses/denial/settings/LICENSE.md \
+            assets/usr/share/licenses/denial/settings/README.md \
+            assets/usr/share/licenses/denial/settings/LICENSES/Apache-2.0.txt \
+            assets/usr/share/licenses/denial/settings/LICENSES/GPL-3.0-only.txt \
+            assets/usr/share/denial/settings/SOURCE_LOCK.json; do
+            test -f "$RUNNER_TEMP/settings/$path"
+          done
+
+      - name: Prepare Settings artifact
+        run: |
+          set -euo pipefail
+          artifact="$RUNNER_TEMP/settings-artifact"
+          rm -rf -- "$artifact"
+          mkdir -p -- "$artifact"
+          cp -a -- "$RUNNER_TEMP/settings/." "$artifact/"
+
+      - name: Upload Settings artifact
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: termux-settings
+          path: ${{ runner.temp }}/settings-artifact
+          if-no-files-found: error
+          retention-days: 14

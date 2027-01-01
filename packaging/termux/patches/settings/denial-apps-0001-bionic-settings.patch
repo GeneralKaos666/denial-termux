@@ -1,0 +1,44 @@
+diff --git a/apps/settings/src/lock.rs b/apps/settings/src/lock.rs
+index b5d20a4..3925b0b 100644
+--- a/apps/settings/src/lock.rs
++++ b/apps/settings/src/lock.rs
+@@ -91,8 +91,17 @@ fn flags_in(reply: &[u8; 24]) -> Option<u32> {
+     (&reply[..8] == b"PWER1\0\0\0" && word(8) == 0).then_some(word(16))
+ }
+ 
++/// The folder's attributes say it is encrypted; None when statx cannot
++/// tell. bionic exports statx only from API 30, and Phonewave's encryption
++/// is absent on Termux.
++#[cfg(target_os = "android")]
++fn encrypted(_path: &std::path::Path) -> Option<bool> {
++    None
++}
++
+ /// The folder's attributes say it is encrypted; None when statx cannot
+ /// tell.
++#[cfg(not(target_os = "android"))]
+ fn encrypted(path: &std::path::Path) -> Option<bool> {
+     use std::os::unix::ffi::OsStrExt;
+     let path = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
+diff --git a/apps/settings/src/main.rs b/apps/settings/src/main.rs
+index 32220ff..0325478 100644
+--- a/apps/settings/src/main.rs
++++ b/apps/settings/src/main.rs
+@@ -14,6 +14,7 @@ mod developer;
+ mod diagnostics;
+ mod droidloom;
+ mod fingerprint;
++#[cfg(not(target_os = "android"))]
+ mod glibc;
+ mod instance;
+ mod language;
+@@ -53,7 +54,8 @@ fn main() {
+     // Two malloc arenas, before any thread starts. glibc gives each of
+     // Settings' two dozen threads an arena of its own, and where the kernel
+     // backs memory with huge pages each arena holds 2 MiB: on the phones
+-    // that was half of Settings' memory.
++    // that was half of Settings' memory. bionic has no mallopt.
++    #[cfg(not(target_os = "android"))]
+     // SAFETY: mallopt only sets an allocator parameter.
+     unsafe {
+         libc::mallopt(libc::M_ARENA_MAX, 2);

@@ -1,0 +1,21 @@
+diff --git a/crates/gpui_platform_linux/src/linux/wayland/drag_icon.rs b/crates/gpui_platform_linux/src/linux/wayland/drag_icon.rs
+index bafda86..9fa3583 100644
+--- a/crates/gpui_platform_linux/src/linux/wayland/drag_icon.rs
++++ b/crates/gpui_platform_linux/src/linux/wayland/drag_icon.rs
+@@ -131,6 +131,16 @@ fn premultiplied(pixels: &[u8]) -> Vec<u8> {
+ 
+ fn shared_memory(bytes: &[u8]) -> io::Result<File> {
+     // SAFETY: the name is a valid C string, which the call copies.
++    #[cfg(target_os = "android")]
++    let fd = unsafe {
++        libc::syscall(
++            libc::SYS_memfd_create,
++            c"gpui-drag".as_ptr(),
++            libc::MFD_CLOEXEC,
++        ) as libc::c_int
++    };
++    // SAFETY: the name is a valid C string, which the call copies.
++    #[cfg(not(target_os = "android"))]
+     let fd = unsafe { libc::memfd_create(c"gpui-drag".as_ptr(), libc::MFD_CLOEXEC) };
+     if fd < 0 {
+         return Err(io::Error::last_os_error());
