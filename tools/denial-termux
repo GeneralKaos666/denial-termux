@@ -617,6 +617,50 @@ PY
   trap - EXIT
 }
 
+rewrite_termux_desktop_entries() {
+  local applications="$1"
+
+  python3 - "$applications" <<'PY'
+import pathlib
+import sys
+
+applications = pathlib.Path(sys.argv[1])
+entries = {
+    "org.denialwm.Settings.desktop": ("denial-settings", "denial-settings"),
+    "org.denialwm.Welcome.desktop": (
+        "denial-settings --welcome",
+        "denial-settings",
+    ),
+}
+for name, (exec_line, try_exec_line) in entries.items():
+    path = applications / name
+    if not path.is_file():
+        sys.stderr.write(
+            f"denial-termux: missing desktop entry: {path}\n"
+        )
+        raise SystemExit(1)
+    lines = path.read_text(encoding="utf-8").splitlines()
+    rewritten = []
+    seen_exec = False
+    seen_try_exec = False
+    for line in lines:
+        if line.startswith("Exec="):
+            rewritten.append("Exec=" + exec_line)
+            seen_exec = True
+        elif line.startswith("TryExec="):
+            rewritten.append("TryExec=" + try_exec_line)
+            seen_try_exec = True
+        else:
+            rewritten.append(line)
+    if not (seen_exec and seen_try_exec):
+        sys.stderr.write(
+            f"denial-termux: desktop entry lacks Exec= or TryExec=: {path}\n"
+        )
+        raise SystemExit(1)
+    path.write_text("\n".join(rewritten) + "\n", encoding="utf-8")
+PY
+}
+
 package_command() {
   local engine=""
   local bundle=""
@@ -793,10 +837,12 @@ PY
   install -m 0644 -- "$outputs_conf" \
     "$prefix_root/opt/denial/etc/outputs.conf"
   cp -a -- "$settings/assets/usr/share/." "$prefix_root/share/"
+  rewrite_termux_desktop_entries "$prefix_root/share/applications"
 
   deb="$out/denial_${version}_aarch64.deb"
   rm -f -- "$deb"
   dpkg-deb --build --root-owner-group "$staging" "$deb"
+  rm -rf --one-file-system -- "$staging"
   trap - EXIT
   printf '%s\n' "$deb"
 }
@@ -1164,6 +1210,7 @@ build_engine_entry() {
   local base_path="$PATH"
   local vpython_root="$cache_root/vpython"
   local jobs
+  local clang_resource_dir
 
   install -d -m 0755 "$cache_root" "$cache_root/engine" "$build_root"
   if command -v flock >/dev/null 2>&1; then
@@ -1203,6 +1250,11 @@ build_engine_entry() {
   [[ -d "$vulkan_include" ]] \
     || die "Android NDK sysroot headers are missing: $vulkan_include"
   [[ -d "$stubs" ]] || die "missing Termux stub headers: $stubs"
+  clang_resource_dir="$("$toolchain/bin/clang" --print-resource-dir 2>/dev/null)" \
+    || die "could not query clang resource directory: $toolchain/bin/clang"
+  clang_resource_dir="${clang_resource_dir%/}"
+  [[ "$clang_resource_dir" == /* && -d "$clang_resource_dir/lib/linux" ]] \
+    || die "clang resource directory is missing lib/linux: $clang_resource_dir"
 
   if [[ -z "$depot_tools" ]]; then
     if command -v gclient >/dev/null 2>&1; then
@@ -1273,6 +1325,7 @@ build_engine_entry() {
     --gn-args=use_default_linux_sysroot=false
     --gn-args=skia_use_perfetto=false
     --gn-args="custom_sysroot=\"$sysroot\""
+    --gn-args="termux_clang_resource_dir=\"$clang_resource_dir\""
     --gn-args=is_termux=true
     --gn-args=is_termux_host=false
     --gn-args=termux_api_level=26

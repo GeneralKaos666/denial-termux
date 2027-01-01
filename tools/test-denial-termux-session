@@ -19,6 +19,10 @@ def executable(path, contents):
     path.chmod(0o755)
 
 
+PACKAGED_OUTPUTS = "# packaged declarative outputs\n"
+TERMUX_BASH = "/data/data/com.termux/files/usr/bin/bash"
+
+
 DENIALD_STUB = r'''#!/usr/bin/env python3
 import json
 import os
@@ -31,7 +35,7 @@ def record(message):
 
 
 record("deniald:args:" + json.dumps(sys.argv[1:]))
-for key in sorted(k for k in os.environ if k.startswith("DENIAL_")):
+for key in sorted(k for k in os.environ if k.startswith(("DENIAL_", "XDG_"))):
     record(f"deniald:env:{key}={os.environ[key]}")
 if os.environ.get("TEST_MODE") == "restart":
     marker = os.environ["TEST_EVENTS"] + ".restarted"
@@ -96,7 +100,15 @@ class Fixture:
         launcher_dir = self.prefix / "bin"
         launcher_dir.mkdir(parents=True, exist_ok=True)
         self.launcher = launcher_dir / "denial-session"
-        shutil.copy2(LAUNCHER, self.launcher)
+        launcher_text = LAUNCHER.read_text(encoding="utf-8")
+        termux_bash = Path("/data/data/com.termux/files/usr/bin/bash")
+        if not termux_bash.is_file():
+            host_bash = shutil.which("bash")
+            assert host_bash, "missing host bash"
+            first, remainder = launcher_text.split("\n", 1)
+            assert first.startswith("#!"), first
+            launcher_text = f"#!{host_bash}\n{remainder}"
+        self.launcher.write_text(launcher_text, encoding="utf-8")
         self.launcher.chmod(0o755)
         self.resolved_prefix = Path(os.path.realpath(self.launcher)).parent.parent
         self.resolved_launcher = str(Path(os.path.realpath(self.launcher)))
@@ -105,7 +117,13 @@ class Fixture:
         executable(bin_dir / "denialctl", "#!/bin/sh\nexit 0\n")
         executable(bin_dir / "denial-settings", "#!/bin/sh\nexit 0\n")
         shutil.copy2(SESSION_CONF, etc_dir / "session.conf")
-        (etc_dir / "outputs.conf").write_text("")
+        packaged_outputs = etc_dir / "outputs.conf"
+        packaged_outputs.write_text(PACKAGED_OUTPUTS)
+        packaged_outputs.chmod(0o444)
+        self.state_output = (
+            self.case / "home" / ".local" / "state" / "denial" / "outputs.conf"
+        )
+        self.runtime_dir = self.prefix / "tmp" / "denial-runtime"
         (bundle_dir / "data" / "icudtl.dat").write_bytes(b"")
         (bundle_dir / "lib" / "libapp.so").write_bytes(b"")
         (bundle_dir / "lib" / "libflutter_engine.so").write_bytes(b"")
@@ -116,7 +134,7 @@ class Fixture:
         self.env = {
             key: value
             for key, value in os.environ.items()
-            if not key.startswith(("DENIAL_", "DENIA_", "CHAMELEON_"))
+            if not key.startswith(("DENIAL_", "DENIA_", "CHAMELEON_", "XDG_"))
         }
         self.env["PATH"] = f"{stubs}{os.pathsep}{toolbin}"
         self.env["TEST_EVENTS"] = str(self.events)
@@ -139,6 +157,7 @@ class Fixture:
 def main():
     assert LAUNCHER.is_file(), f"missing launcher: {LAUNCHER}"
     assert SESSION_CONF.is_file(), f"missing session config: {SESSION_CONF}"
+    assert LAUNCHER.read_text().splitlines()[0] == f"#!{TERMUX_BASH}"
 
     with tempfile.TemporaryDirectory(prefix="denial-termux-session-") as temporary:
         base = Path(temporary)
@@ -150,7 +169,19 @@ def main():
 
         toolbin = base / "toolbin"
         toolbin.mkdir()
-        for name in ("bash", "python3", "readlink", "dirname"):
+        for name in (
+            "bash",
+            "python3",
+            "readlink",
+            "dirname",
+            "mkdir",
+            "chmod",
+            "mktemp",
+            "install",
+            "cmp",
+            "mv",
+            "rm",
+        ):
             source = shutil.which(name)
             assert source, f"missing host tool: {name}"
             (toolbin / name).symlink_to(source)
@@ -197,7 +228,7 @@ def main():
             "--render-device",
             "/dev/dri/renderD130",
             "--output-config",
-            str(inside.resolved_prefix / "opt/denial/etc/outputs.conf"),
+            str(inside.state_output),
             "--wayland",
             "--flutter-bundle",
             str(inside.resolved_prefix / "opt/denial/bundle"),
@@ -215,11 +246,87 @@ def main():
         assert env["DENIAL_CONTROL_TOOL"] == str(
             inside.resolved_prefix / "opt/denial/bin/denialctl"
         ), env
+        assert inside.state_output.is_file(), inside.state_output
+        assert inside.state_output.read_text() == PACKAGED_OUTPUTS
+        assert os.access(inside.state_output.parent, os.W_OK)
+        assert env["XDG_RUNTIME_DIR"] == str(
+            inside.resolved_prefix / "tmp/denial-runtime"
+        ), env
+        runtime = Path(env["XDG_RUNTIME_DIR"])
+        assert runtime.is_dir()
+        assert runtime.stat().st_mode & 0o777 == 0o700
+        assert env["XDG_DATA_DIRS"] == (
+            f"{inside.resolved_prefix}/share:/usr/local/share:/usr/share"
+        ), env
+
+        # Packaged declarative output templates seed a writable user state.
+        # User display changes persist while the template is unchanged and are
+        # refreshed when the packaged template changes.
+        sync = Fixture(base, stubs, toolbin, "output-sync")
+        sync_env = {
+            "CHAMELEON_INIT": "1",
+            "CHAMELEON_DRM_CARD": "2",
+            "CHAMELEON_DRM_RENDER": "130",
+        }
+        result = sync.run(env=sync_env)
+        assert result.returncode == 0, (result.returncode, result.stderr)
+        assert sync.state_output.read_text() == PACKAGED_OUTPUTS
+        sync_args = find_json(records(sync.events), "deniald:args:")
+        selected = sync_args[sync_args.index("--output-config") + 1]
+        assert selected == str(sync.state_output), (selected, sync.state_output)
+        assert os.access(Path(selected).parent, os.W_OK)
+        sync.state_output.write_text("DP-1=0,0\n")
+        result = sync.run(env=sync_env)
+        assert result.returncode == 0, (result.returncode, result.stderr)
+        assert sync.state_output.read_text() == "DP-1=0,0\n"
+        (sync.etc_dir / "outputs.conf").chmod(0o644)
+        (sync.etc_dir / "outputs.conf").write_text("# updated template\n")
+        (sync.etc_dir / "outputs.conf").chmod(0o444)
+        result = sync.run(env=sync_env)
+        assert result.returncode == 0, (result.returncode, result.stderr)
+        assert sync.state_output.read_text() == "# updated template\n"
+
+        # A relative XDG_RUNTIME_DIR falls back to a private directory under
+        # the prefix, while an absolute one is preserved.
+        relative_runtime = Fixture(base, stubs, toolbin, "relative-runtime")
+        result = relative_runtime.run(
+            env={
+                "CHAMELEON_INIT": "1",
+                "CHAMELEON_DRM_CARD": "2",
+                "CHAMELEON_DRM_RENDER": "130",
+                "XDG_RUNTIME_DIR": "relative",
+                "XDG_DATA_DIRS": "/custom/share",
+            }
+        )
+        assert result.returncode == 0, (result.returncode, result.stderr)
+        relative_env = find_env(records(relative_runtime.events))
+        expected_runtime = relative_runtime.resolved_prefix / "tmp/denial-runtime"
+        assert relative_env["XDG_RUNTIME_DIR"] == str(expected_runtime), relative_env
+        assert expected_runtime.stat().st_mode & 0o777 == 0o700
+        assert relative_env["XDG_DATA_DIRS"] == (
+            f"{relative_runtime.resolved_prefix}/share:/custom/share"
+        ), relative_env
+
+        preset_runtime = Fixture(base, stubs, toolbin, "preset-runtime")
+        runtime_path = preset_runtime.case / "runtime"
+        runtime_path.mkdir(mode=0o700)
+        result = preset_runtime.run(
+            env={
+                "CHAMELEON_INIT": "1",
+                "CHAMELEON_DRM_CARD": "2",
+                "CHAMELEON_DRM_RENDER": "130",
+                "XDG_RUNTIME_DIR": str(runtime_path),
+            }
+        )
+        assert result.returncode == 0, (result.returncode, result.stderr)
+        preset_env = find_env(records(preset_runtime.events))
+        assert preset_env["XDG_RUNTIME_DIR"] == str(runtime_path), preset_env
 
         # DENIAL_DRM_DEVICE wins over the Chameleon card number, and explicit
         # path overrides replace the packaged layout.
         custom_session = base / "custom-session.conf"
         custom_session.write_text(': "${DENIAL_SHELL_PROFILE:=mobile}"\n')
+        (base / "custom-outputs.conf").write_text("# custom outputs\n")
         override = Fixture(base, stubs, toolbin, "device-override")
         result = override.run(
             env={
@@ -283,6 +390,9 @@ def main():
         assert str(
             check.resolved_prefix / "opt/denial/bin/denial-settings"
         ) in result.stdout
+        assert str(check.state_output) in result.stdout, result.stdout
+        assert str(check.resolved_prefix / "tmp/denial-runtime") in result.stdout
+        assert f"{check.resolved_prefix}/share:" in result.stdout, result.stdout
 
         # Status 75 restarts deniald in the same session; other statuses end it.
         restart = Fixture(base, stubs, toolbin, "restart")
@@ -318,7 +428,8 @@ def main():
 
         print(
             "PASS: termux launcher re-execs chameleon, passes shifted DRM nodes "
-            "and Termux paths, honors overrides and --check, and restarts on 75"
+            "and Termux paths, syncs writable output state, provides runtime "
+            "and data dirs, honors overrides and --check, and restarts on 75"
         )
 
 

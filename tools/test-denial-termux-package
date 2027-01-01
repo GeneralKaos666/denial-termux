@@ -34,10 +34,29 @@ ASSETS = (
 )
 
 DEFAULT_DEPENDS = (
-    "chameleon (>= 0.2.0), libandroid-stub, libglvnd, "
-    "vulkan-loader-generic, libdrm, libinput, libseat, libudev-zero, "
-    "libwayland, libxkbcommon, fontconfig, dbus, libc++"
+    "chameleon (>= 0.2.0), bash, coreutils, xkeyboard-config, "
+    "libandroid-stub, libglvnd, vulkan-loader-generic, libdrm, libinput, "
+    "libseat, libudev-zero, libwayland, libxkbcommon, fontconfig, dbus, libc++"
 )
+
+DESKTOP_FILES = {
+    "applications/org.denialwm.Settings.desktop": (
+        "[Desktop Entry]\n"
+        "Type=Application\n"
+        "Name=Settings\n"
+        "Exec=denial-settings\n"
+        "TryExec=denial-settings\n"
+        "Icon=org.denialwm.Settings\n"
+    ),
+    "applications/org.denialwm.Welcome.desktop": (
+        "[Desktop Entry]\n"
+        "Type=Application\n"
+        "Name=Welcome to Denial\n"
+        "Exec=denial-settings --welcome\n"
+        "TryExec=denial-settings\n"
+        "Icon=org.denialwm.Settings\n"
+    ),
+}
 
 DEFAULT_CONTROL = (
     "Package: denial\n"
@@ -112,6 +131,9 @@ paths = [arg for arg in args if not arg.startswith("-")]
 if flag is None or not paths:
     sys.stderr.write("fake readelf: bad arguments\n")
     sys.exit(2)
+if flag == __import__("os").environ.get("FAIL_READELF_FLAG"):
+    sys.stderr.write("fake readelf: forced failure\n")
+    sys.exit(1)
 path = Path(paths[-1])
 blob = path.read_bytes()
 if not blob.startswith(b"\x7fELF"):
@@ -233,7 +255,7 @@ class PackageVerifierTest(unittest.TestCase):
         (prefix / "bin").mkdir(parents=True)
         write_executable(
             prefix / "bin" / "denial-session",
-            "#!/usr/bin/env bash\n"
+            "#!/data/data/com.termux/files/usr/bin/bash\n"
             "set -euo pipefail\n"
             "exit 0\n",
         )
@@ -272,7 +294,10 @@ class PackageVerifierTest(unittest.TestCase):
         for relative in ASSETS:
             path = share / relative
             path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text(f"{relative}\n")
+            if relative in DESKTOP_FILES:
+                path.write_text(DESKTOP_FILES[relative])
+            else:
+                path.write_text(f"{relative}\n")
         return root
 
     def make_deb(self, root=None, control=DEFAULT_CONTROL, name="fixture.deb"):
@@ -286,9 +311,11 @@ class PackageVerifierTest(unittest.TestCase):
         )
         return deb, root
 
-    def run_verifier(self, deb, stubs, extra_args=None):
+    def run_verifier(self, deb, stubs, extra_args=None, env_extra=None):
         env = dict(os.environ)
         env["PATH"] = f"{stubs}{os.pathsep}{os.environ['PATH']}"
+        if env_extra:
+            env.update(env_extra)
         args = [str(VERIFIER), "--deb", str(deb)]
         if extra_args:
             args.extend(extra_args)
@@ -405,6 +432,11 @@ class PackageVerifierTest(unittest.TestCase):
             ),
             "missing libc++": DEFAULT_DEPENDS.replace(", libc++", ""),
             "missing libwayland": DEFAULT_DEPENDS.replace(", libwayland", ""),
+            "missing bash": DEFAULT_DEPENDS.replace(", bash", ""),
+            "missing coreutils": DEFAULT_DEPENDS.replace(", coreutils", ""),
+            "missing xkeyboard-config": DEFAULT_DEPENDS.replace(
+                ", xkeyboard-config", ""
+            ),
         }
         for label, depends in cases.items():
             with self.subTest(case=label):
@@ -481,6 +513,49 @@ class PackageVerifierTest(unittest.TestCase):
         result = self.run_verifier(deb, stubs)
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("AArch64", result.stderr)
+
+    def test_rejects_non_termux_launcher_shebang(self):
+        stubs = self.make_stubs()
+        deb, root = self.make_deb()
+        session = root / PREFIX / "bin" / "denial-session"
+        session.write_text(
+            "#!/usr/bin/env bash\nset -euo pipefail\nexit 0\n"
+        )
+        result = self.run_verifier(deb, stubs)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("/data/data/com.termux/files/usr/bin/bash", result.stderr)
+
+    def test_rejects_unrewritten_desktop_entries(self):
+        stubs = self.make_stubs()
+        for relative in (
+            "share/applications/org.denialwm.Settings.desktop",
+            "share/applications/org.denialwm.Welcome.desktop",
+        ):
+            with self.subTest(relative=relative):
+                deb, root = self.make_deb()
+                target = root / PREFIX / relative
+                text = target.read_text()
+                text = text.replace(
+                    "Exec=denial-settings", "Exec=/usr/lib/denial-apps/settings"
+                ).replace(
+                    "TryExec=denial-settings",
+                    "TryExec=/usr/lib/denial-apps/settings",
+                )
+                target.write_text(text)
+                result = self.run_verifier(deb, stubs)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(relative.split("/")[-1], result.stderr)
+
+    def test_rejects_readelf_dynamic_and_program_header_failures(self):
+        stubs = self.make_stubs()
+        for flag in ("-d", "-l"):
+            with self.subTest(flag=flag):
+                deb, _ = self.make_deb()
+                result = self.run_verifier(
+                    deb, stubs, env_extra={"FAIL_READELF_FLAG": flag}
+                )
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("read", result.stderr.lower())
 
     def test_denial_termux_verify_delegates_to_package_verifier(self):
         stubs = self.make_stubs()

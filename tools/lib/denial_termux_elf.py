@@ -52,7 +52,9 @@ def verify_elf(path, label):
         raise VerifyError(f"{label} is not AArch64: {path}")
 
     dynamic_result = _run(["readelf", "-d", str(path)], label)
-    dynamic = dynamic_result.stdout if dynamic_result.returncode == 0 else ""
+    if dynamic_result.returncode != 0:
+        raise VerifyError(f"cannot read {label} dynamic section: {path}")
+    dynamic = dynamic_result.stdout
     needed = re.findall(r"\(NEEDED\).*?\[([^\]]+)\]", dynamic)
     forbidden = [name for name in needed if name in FORBIDDEN_LIBRARIES]
     glibc = [name for name in forbidden if name in GLIBC_LIBRARIES]
@@ -65,17 +67,18 @@ def verify_elf(path, label):
         raise VerifyError(f"{label} depends on libgcc_s.so.1: {path}")
 
     program_result = _run(["readelf", "-l", str(path)], label)
-    if program_result.returncode == 0:
-        match = re.search(
-            r"Requesting program interpreter:\s*(.*?)\]",
-            program_result.stdout,
+    if program_result.returncode != 0:
+        raise VerifyError(f"cannot read {label} program headers: {path}")
+    match = re.search(
+        r"Requesting program interpreter:\s*(.*?)\]",
+        program_result.stdout,
+    )
+    interpreter = match.group(1).strip() if match else ""
+    if interpreter and interpreter != BIONIC_INTERPRETER:
+        raise VerifyError(
+            f"{label} interpreter is {interpreter}, expected "
+            f"{BIONIC_INTERPRETER}: {path}"
         )
-        interpreter = match.group(1).strip() if match else ""
-        if interpreter and interpreter != BIONIC_INTERPRETER:
-            raise VerifyError(
-                f"{label} interpreter is {interpreter}, expected "
-                f"{BIONIC_INTERPRETER}: {path}"
-            )
 
 
 def verify_symbols(path, label, symbols):

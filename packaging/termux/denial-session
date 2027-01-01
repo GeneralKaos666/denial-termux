@@ -1,4 +1,4 @@
-#!/usr/bin/env bash
+#!/data/data/com.termux/files/usr/bin/bash
 set -euo pipefail
 
 die() {
@@ -41,6 +41,146 @@ resolve_override() {
   fi
 }
 
+default_user_output_config() {
+  local config_home="${XDG_CONFIG_HOME:-}"
+  if [[ -z "$config_home" ]]; then
+    [[ -n "${HOME:-}" ]] \
+      || die 'HOME is unset and XDG_CONFIG_HOME was not provided'
+    config_home="$HOME/.config"
+  fi
+  [[ "$config_home" == /* ]] \
+    || die "XDG_CONFIG_HOME must be an absolute path: $config_home"
+  printf '%s/denial/outputs.conf\n' "${config_home%/}"
+}
+
+default_user_output_state() {
+  local state_home="${XDG_STATE_HOME:-}"
+  if [[ -z "$state_home" ]]; then
+    [[ -n "${HOME:-}" ]] \
+      || die 'HOME is unset and XDG_STATE_HOME was not provided'
+    state_home="$HOME/.local/state"
+  fi
+  [[ "$state_home" == /* ]] \
+    || die "XDG_STATE_HOME must be an absolute path: $state_home"
+  printf '%s/denial/outputs.conf\n' "${state_home%/}"
+}
+
+is_writable_output_config() {
+  local target="$1"
+  local parent
+
+  [[ ! -L "$target" && -f "$target" && -r "$target" && -w "$target" ]] \
+    || return 1
+  parent="$(dirname -- "$target")"
+  [[ -d "$parent" && -w "$parent" && -x "$parent" ]]
+}
+
+# The packaged outputs.conf lives in a root-owned directory and cannot be
+# replaced in place. Keep a writable user copy in $XDG_STATE_HOME and refresh
+# it from the packaged declarative template whenever the template changes.
+sync_declarative_output_state() {
+  local source="$1"
+  local target="$2"
+  local parent
+  local snapshot
+  local state_temp=''
+  local snapshot_temp=''
+
+  parent="$(dirname -- "$target")"
+  snapshot="$target.declarative-source"
+  [[ -f "$source" && -r "$source" ]] \
+    || die "declarative output configuration is not a readable regular file: $source"
+  [[ ! -L "$target" ]] \
+    || die "writable output state must not be a symbolic link: $target"
+  [[ ! -L "$snapshot" ]] \
+    || die "output state source snapshot must not be a symbolic link: $snapshot"
+
+  (
+    umask 077
+    mkdir -p -- "$parent"
+    if [[ ! -f "$target" || ! -f "$snapshot" ]] \
+      || ! cmp -s -- "$source" "$snapshot"; then
+      state_temp="$(mktemp -- "$parent/.outputs.conf.XXXXXX")"
+      snapshot_temp="$(mktemp -- "$parent/.outputs.conf.source.XXXXXX")"
+      trap 'rm -f -- "${state_temp:-}" "${snapshot_temp:-}"' EXIT
+      install -m 600 -- "$source" "$state_temp"
+      install -m 600 -- "$source" "$snapshot_temp"
+      mv -fT -- "$state_temp" "$target"
+      state_temp=''
+      mv -fT -- "$snapshot_temp" "$snapshot"
+      snapshot_temp=''
+      trap - EXIT
+    fi
+  ) || die "could not synchronize declarative output configuration into writable state: $target"
+}
+
+resolve_output_config() {
+  local configured="${DENIAL_OUTPUT_CONFIG:-}"
+  local source
+  local state
+  local user_config
+
+  if [[ -n "$configured" ]]; then
+    [[ "$configured" == /* ]] \
+      || die "DENIAL_OUTPUT_CONFIG must be an absolute path: $configured"
+    source="$configured"
+  else
+    user_config="$(default_user_output_config)"
+    if [[ -e "$user_config" || -L "$user_config" ]]; then
+      source="$user_config"
+    else
+      source="$DEFAULT_OUTPUT_CONFIG"
+    fi
+  fi
+
+  if is_writable_output_config "$source"; then
+    printf '%s\n' "$source"
+    return
+  fi
+
+  state="$(default_user_output_state)"
+  sync_declarative_output_state "$source" "$state"
+  printf '%s\n' "$state"
+}
+
+validate_output_state() {
+  local target="$1"
+  local parent
+
+  [[ ! -L "$target" ]] \
+    || die "writable output state must not be a symbolic link: $target"
+  [[ -f "$target" && -r "$target" && -w "$target" ]] \
+    || die "output state is not a readable and writable regular file: $target"
+  parent="$(dirname -- "$target")"
+  [[ -d "$parent" && -w "$parent" && -x "$parent" ]] \
+    || die "output state directory must be writable for persistent display changes: $parent"
+}
+
+ensure_runtime_dir() {
+  local runtime="${XDG_RUNTIME_DIR:-}"
+
+  if [[ "$runtime" == /* ]]; then
+    if [[ ! -d "$runtime" ]]; then
+      (umask 077 && mkdir -p -- "$runtime") \
+        || die "could not create XDG_RUNTIME_DIR: $runtime"
+      chmod 700 -- "$runtime" 2>/dev/null || true
+    fi
+    [[ -d "$runtime" && -w "$runtime" && -x "$runtime" ]] \
+      || die "XDG_RUNTIME_DIR is not a writable directory: $runtime"
+    export XDG_RUNTIME_DIR="$runtime"
+    return
+  fi
+
+  runtime="$package_prefix/tmp/denial-runtime"
+  (umask 077 && mkdir -p -- "$runtime") \
+    || die "could not create private runtime directory: $runtime"
+  chmod 700 -- "$runtime" \
+    || die "could not secure private runtime directory: $runtime"
+  [[ -d "$runtime" && -w "$runtime" && -x "$runtime" ]] \
+    || die "private runtime directory is not accessible: $runtime"
+  export XDG_RUNTIME_DIR="$runtime"
+}
+
 CONFIG_FILE="$(resolve_override DENIAL_SESSION_CONFIG "$DEFAULT_CONFIG")"
 readonly CONFIG_FILE
 
@@ -54,7 +194,8 @@ fi
 
 bundle="$(resolve_override DENIAL_FLUTTER_BUNDLE "$DEFAULT_BUNDLE")"
 settings_binary="$(resolve_override DENIAL_SETTINGS_BINARY "$DEFAULT_SETTINGS")"
-output_config="$(resolve_override DENIAL_OUTPUT_CONFIG "$DEFAULT_OUTPUT_CONFIG")"
+output_config="$(resolve_output_config)"
+validate_output_state "$output_config"
 readonly bundle settings_binary output_config
 
 shell_profile="${DENIAL_SHELL_PROFILE:-desktop}"
@@ -69,6 +210,16 @@ export DENIAL_SHELL_PROFILE="$shell_profile"
 export DENIAL_NO_VULKAN DENIAL_POLKIT_AGENT
 export DENIAL_SETTINGS_BINARY="$settings_binary"
 export DENIAL_CONTROL_TOOL="${DENIAL_CONTROL_TOOL:-$DENIALCTL}"
+
+# Termux installs desktop entries and icons under $PREFIX/share. Keep the
+# standard system data directories in the search path as well.
+case ":${XDG_DATA_DIRS:-}:" in
+  *":${package_prefix}/share:"*) ;;
+  *) XDG_DATA_DIRS="${package_prefix}/share:${XDG_DATA_DIRS:-/usr/local/share:/usr/share}" ;;
+esac
+export XDG_DATA_DIRS
+
+ensure_runtime_dir
 
 resolve_drm_device() {
   if [[ -n "${DENIAL_DRM_DEVICE:-}" ]]; then
@@ -123,6 +274,8 @@ if [[ "$check_mode" == 1 ]]; then
   printf 'ok  %-16s %s\n' 'settings' "$DENIAL_SETTINGS_BINARY"
   printf 'ok  %-16s %s\n' 'control tool' "$DENIAL_CONTROL_TOOL"
   printf 'ok  %-16s %s\n' 'output config' "$output_config"
+  printf 'ok  %-16s %s\n' 'runtime dir' "$XDG_RUNTIME_DIR"
+  printf 'ok  %-16s %s\n' 'data dirs' "$XDG_DATA_DIRS"
   printf 'ok  %-16s %s\n' 'DRM device' "$drm_device"
   printf 'ok  %-16s %s\n' 'render device' "${render_device:-none}"
   printf 'ok  %-16s %s\n' 'shell profile' "$DENIAL_SHELL_PROFILE"

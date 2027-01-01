@@ -372,6 +372,8 @@ git commit -m "build: cross-build denial settings for termux bionic"
   - `DENIAL_DRM_DEVICE` if set, else `/dev/dri/card${CHAMELEON_DRM_CARD:-...}` (fallback first `/dev/dri/card[0-9]*`);
   - `DENIAL_RENDER_DEVICE` if set, else `/dev/dri/renderD${CHAMELEON_DRM_RENDER:-...}` when known;
   - bundle `$prefix/opt/denial/bundle`, settings `$prefix/opt/denial/bin/denial-settings`, session config `$prefix/opt/denial/etc/session.conf` (overridable with `DENIAL_SESSION_CONFIG`, `DENIAL_FLUTTER_BUNDLE`, `DENIAL_SETTINGS_BINARY`, `DENIAL_OUTPUT_CONFIG`).
+  - output config: the packaged `$prefix/opt/denial/etc/outputs.conf` is a read-only declarative template; the launcher synchronizes it to writable `$XDG_STATE_HOME/denial/outputs.conf` (or a writable `$XDG_CONFIG_HOME/denial/outputs.conf` when present) and passes that path to `deniald` so display changes persist.
+  - exports `XDG_DATA_DIRS` with `$prefix/share` first (keeping `$XDG_DATA_DIRS` or `/usr/local/share:/usr/share`) and ensures an absolute writable `XDG_RUNTIME_DIR` (private mode-0700 `$prefix/tmp/denial-runtime` when unset or relative).
 - It sources the session config, exports `DENIAL_SHELL_PROFILE`, `DENIAL_NO_VULKAN` default `1` (preserving explicit `0`), `DENIAL_POLKIT_AGENT` default `0`, `DENIAL_SETTINGS_BINARY`, `DENIAL_CONTROL_TOOL`, and runs `$prefix/opt/denial/bin/deniald --device ... [--render-device ...] --output-config ... --wayland --flutter-bundle ... --no-xwayland --no-polkit-agent`.
 - It supports `--check` without starting the compositor, and never requires `Xwayland`, `systemctl`, or `denial-polkit-agent`.
 
@@ -422,8 +424,8 @@ git commit -m "termux: add chameleon real-drm session launcher"
   - `.../usr/opt/denial/bin/{deniald,denialctl,denial-settings}`;
   - `.../usr/opt/denial/bundle/lib/{libflutter_engine.so,libapp.so}`, `.../usr/opt/denial/bundle/data/{icudtl.dat,flutter_assets/}`;
   - `.../usr/opt/denial/etc/{session.conf,outputs.conf}`;
-  - `.../usr/share/applications/org.denialwm.{Settings,Welcome}.desktop`, Settings icons, licenses and source locks.
-- `tools/verify-denial-termux-package --deb FILE` unpacks the package and verifies package metadata (`Package: denial`, `Architecture: aarch64`, `Depends` includes `chameleon (>= 0.2.0)` and the Termux runtime packages), expected paths, that every ELF is AArch64, no glibc `DT_NEEDED`, interpreter if present is `/system/bin/linker64`, engine exports include the three Denial symbols, and bundle/asset files are present.
+  - `.../usr/share/applications/org.denialwm.{Settings,Welcome}.desktop` rewritten for Termux (`Exec`/`TryExec` = `denial-settings`, Welcome with `--welcome`), Settings icons, licenses and source locks.
+- `tools/verify-denial-termux-package --deb FILE` unpacks the package and verifies package metadata (`Package: denial`, `Architecture: aarch64`, `Depends` includes `chameleon (>= 0.2.0)`, `bash`, `coreutils`, `xkeyboard-config` and the Termux runtime packages), expected paths, Termux launcher shebang and rewritten desktop entries, that every ELF is AArch64, no glibc `DT_NEEDED`, interpreter if present is `/system/bin/linker64`, engine exports include the three Denial symbols, and bundle/asset files are present.
 
 - [ ] **Step 1: Write the failing package verifier tests**
 
@@ -431,7 +433,7 @@ Create `tools/test-denial-termux-package` using a temporary fake `dpkg-deb`/`rea
 
 - [ ] **Step 2: Implement package and verifier**
 
-Create `packaging/termux/deb/control.in` with `Package: denial`, `Architecture: aarch64`, `Maintainer: GeneralKaos666 <xkiller1177@gmail.com>`, `Section: x11`, `Priority: optional`, `Depends: chameleon (>= 0.2.0), libandroid-stub, libglvnd, vulkan-loader-generic, libdrm, libinput, libseat, libudev-zero, libwayland, libxkbcommon, fontconfig, dbus, libc++` (adjust only from actual `DT_NEEDED` verification; keep the dependency set explicit and checked). Implement `tools/denial-termux package` to stage the layout, substitute `Version`, copy `packaging/arch/outputs.conf`, and build the `.deb`. Implement `tools/verify-denial-termux-package` per the interface. Put the ELF/linker checks in a shared Python helper used by `verify`,`verify-bundle`, and `verify-settings`.
+Create `packaging/termux/deb/control.in` with `Package: denial`, `Architecture: aarch64`, `Maintainer: GeneralKaos666 <xkiller1177@gmail.com>`, `Section: x11`, `Priority: optional`, `Depends: chameleon (>= 0.2.0), bash, coreutils, xkeyboard-config, libandroid-stub, libglvnd, vulkan-loader-generic, libdrm, libinput, libseat, libudev-zero, libwayland, libxkbcommon, fontconfig, dbus, libc++` (adjust only from actual `DT_NEEDED` verification; keep the dependency set explicit and checked). Implement `tools/denial-termux package` to stage the layout, substitute `Version`, copy `packaging/arch/outputs.conf`, rewrite the Settings/Welcome desktop `Exec`/`TryExec` lines for Termux, and build the `.deb`. Implement `tools/verify-denial-termux-package` per the interface. Put the ELF/linker checks in a shared Python helper used by `verify`,`verify-bundle`, and `verify-settings`.
 
 - [ ] **Step 3: Add the CI package job**
 
@@ -460,7 +462,7 @@ git commit -m "build: package and verify denial for termux"
 - Test: `tools/test-denial-termux`, `tools/test-denial-termux-session`, `tools/test-denial-termux-package`
 
 **Interfaces:**
-- Workflow triggers on pushes to the port branch (`main` in `GeneralKaos666/denial-termux`) and `workflow_dispatch`; it uses path filters for `.github/workflows/termux.yml`, `packaging/termux/**`, `tools/denial-termux*`, `tools/verify-denial-termux-package`, `compositor/**`, `dart_shell/**`, `settings/SOURCE_LOCK.json` and `prebuilt/flutter-engine/SOURCE_LOCK.json`. Concurrency cancels superseded branch runs. Artifacts retain 14 days; no publishing/signing.
+- Workflow triggers on pushes to the port branch (`main` in `GeneralKaos666/denial-termux`) and `workflow_dispatch`; it uses path filters for `.github/workflows/termux.yml`, `packaging/termux/**`, `packaging/arch/outputs.conf`, `tools/denial-termux*`, `tools/lib/denial_termux_elf.py`, `tools/verify-denial-termux-package`, `rust-toolchain.toml`, `compositor/**`, `dart_shell/**`, `settings/SOURCE_LOCK.json`, `settings/org.denialwm.*.desktop` and `prebuilt/flutter-engine/SOURCE_LOCK.json`. Concurrency cancels superseded branch runs. Artifacts retain 14 days; no publishing/signing.
 - `docs/TERMUX_CHAMELEON.md` documents: install the workflow `.deb` with `apt install ./denial_...aarch64.deb` (or `dpkg -i`), start with `denial-session` or `chameleon denial-session`, run `chameleon --probe` first, and use `chameleon --debug-log denial-session` plus `chameleon --report` for reports.
 
 - [ ] **Step 1: Finalize workflow wiring**

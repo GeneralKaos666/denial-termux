@@ -19,6 +19,9 @@ from denial_termux_elf import (  # noqa: E402
 
 PREFIX = Path("data/data/com.termux/files/usr")
 REQUIRED_PACKAGES = (
+    "bash",
+    "coreutils",
+    "xkeyboard-config",
     "libandroid-stub",
     "libglvnd",
     "vulkan-loader-generic",
@@ -32,6 +35,17 @@ REQUIRED_PACKAGES = (
     "dbus",
     "libc++",
 )
+SESSION_SHEBANG = "#!/data/data/com.termux/files/usr/bin/bash"
+REQUIRED_DESKTOP_EXEC = {
+    "share/applications/org.denialwm.Settings.desktop": (
+        "Exec=denial-settings",
+        "TryExec=denial-settings",
+    ),
+    "share/applications/org.denialwm.Welcome.desktop": (
+        "Exec=denial-settings --welcome",
+        "TryExec=denial-settings",
+    ),
+}
 REQUIRED_FILES = (
     "bin/denial-session",
     "opt/denial/bin/deniald",
@@ -205,8 +219,26 @@ def check_paths(root):
         if not (path.stat().st_mode & 0o111):
             raise PackageError(f"package file is not executable: {relative}")
     session = prefix / "bin" / "denial-session"
-    if not session.read_bytes().startswith(b"#!"):
-        raise PackageError("bin/denial-session is not an executable script")
+    first_line = session.read_bytes().split(b"\n", 1)[0]
+    if first_line != SESSION_SHEBANG.encode("utf-8"):
+        raise PackageError(
+            f"bin/denial-session shebang is {first_line!r}, "
+            f"expected {SESSION_SHEBANG}"
+        )
+
+    for relative, expected in REQUIRED_DESKTOP_EXEC.items():
+        path = prefix / relative
+        lines = path.read_text(encoding="utf-8").splitlines()
+        for line in expected:
+            if line not in lines:
+                raise PackageError(
+                    f"{relative} is missing Termux desktop entry line: {line}"
+                )
+        if "Exec=/usr/lib/denial-apps" in "\n".join(lines) \
+                or "TryExec=/usr/lib/denial-apps" in "\n".join(lines):
+            raise PackageError(
+                f"{relative} still points at /usr/lib/denial-apps"
+            )
 
     for relative, target in REQUIRED_SYMLINKS.items():
         path = prefix / relative

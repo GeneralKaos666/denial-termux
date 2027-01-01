@@ -9,11 +9,15 @@ on:
     paths:
       - .github/workflows/termux.yml
       - packaging/termux/**
+      - packaging/arch/outputs.conf
       - tools/denial-termux*
+      - tools/lib/denial_termux_elf.py
       - tools/verify-denial-termux-package
+      - rust-toolchain.toml
       - compositor/**
       - dart_shell/**
       - settings/SOURCE_LOCK.json
+      - settings/org.denialwm.*.desktop
       - prebuilt/flutter-engine/SOURCE_LOCK.json
 
 permissions:
@@ -122,6 +126,8 @@ jobs:
           if [[ ! -x "$ndk_dir/toolchains/llvm/prebuilt/linux-x86_64/bin/clang" ]]; then
             curl -fsSL -o "$RUNNER_TEMP/android-ndk-r30-linux.zip" \
               https://dl.google.com/android/repository/android-ndk-r30-linux.zip
+            # SHA-1 of android-ndk-r30-linux.zip (NDK 30.0.16248370) from
+            # dl.google.com/android/repository/repository2-3.xml.
             echo "5107f898313790e449e87eee2183d9a20602dee9  $RUNNER_TEMP/android-ndk-r30-linux.zip" | sha1sum -c -
             unzip -q "$RUNNER_TEMP/android-ndk-r30-linux.zip" -d "$RUNNER_TEMP"
             rm -f "$RUNNER_TEMP/android-ndk-r30-linux.zip"
@@ -303,6 +309,10 @@ jobs:
           set -euo pipefail
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends binutils curl pkg-config unzip
+          channel="$(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml)"
+          test -n "$channel"
+          rustup toolchain install "$channel" --profile minimal --target aarch64-linux-android
+          rustup default "$channel"
 
       - name: Install Android NDK r30
         run: |
@@ -311,6 +321,8 @@ jobs:
           if [[ ! -x "$ndk_dir/toolchains/llvm/prebuilt/linux-x86_64/bin/clang" ]]; then
             curl -fsSL -o "$RUNNER_TEMP/android-ndk-r30-linux.zip" \
               https://dl.google.com/android/repository/android-ndk-r30-linux.zip
+            # SHA-1 of android-ndk-r30-linux.zip (NDK 30.0.16248370) from
+            # dl.google.com/android/repository/repository2-3.xml.
             echo "5107f898313790e449e87eee2183d9a20602dee9  $RUNNER_TEMP/android-ndk-r30-linux.zip" | sha1sum -c -
             unzip -q "$RUNNER_TEMP/android-ndk-r30-linux.zip" -d "$RUNNER_TEMP"
             rm -f "$RUNNER_TEMP/android-ndk-r30-linux.zip"
@@ -404,6 +416,8 @@ jobs:
           if [[ ! -x "$ndk_dir/toolchains/llvm/prebuilt/linux-x86_64/bin/clang" ]]; then
             curl -fsSL -o "$RUNNER_TEMP/android-ndk-r30-linux.zip" \
               https://dl.google.com/android/repository/android-ndk-r30-linux.zip
+            # SHA-1 of android-ndk-r30-linux.zip (NDK 30.0.16248370) from
+            # dl.google.com/android/repository/repository2-3.xml.
             echo "5107f898313790e449e87eee2183d9a20602dee9  $RUNNER_TEMP/android-ndk-r30-linux.zip" | sha1sum -c -
             unzip -q "$RUNNER_TEMP/android-ndk-r30-linux.zip" -d "$RUNNER_TEMP"
             rm -f "$RUNNER_TEMP/android-ndk-r30-linux.zip"
