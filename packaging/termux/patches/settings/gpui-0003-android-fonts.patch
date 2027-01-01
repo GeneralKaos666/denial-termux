@@ -1,5 +1,5 @@
 diff --git a/crates/gpui_renderer_wgpu/src/cosmic_text_system.rs b/crates/gpui_renderer_wgpu/src/cosmic_text_system.rs
-index a0c98e4..6eeaad7 100644
+index a0c98e4..ab3cb3b 100644
 --- a/crates/gpui_renderer_wgpu/src/cosmic_text_system.rs
 +++ b/crates/gpui_renderer_wgpu/src/cosmic_text_system.rs
 @@ -200,6 +200,20 @@ impl FontMatchProperties {
@@ -12,7 +12,7 @@ index a0c98e4..6eeaad7 100644
 +    if std::path::Path::new(termux_fonts).is_dir() {
 +        db.load_fonts_dir(termux_fonts);
 +    }
-+    if let Ok(home) = std::env::var("HOME") {
++    if let Some(home) = std::env::var("HOME").ok() {
 +        let dir = std::path::PathBuf::from(home).join(".local/share/fonts");
 +        if dir.is_dir() {
 +            db.load_fonts_dir(dir);
