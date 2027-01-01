@@ -238,6 +238,23 @@ jobs:
           name: termux-engine
           path: ${{ runner.temp }}/engine
 
+      - name: Restore engine shader library
+        run: |
+          set -euo pipefail
+          host="$RUNNER_TEMP/engine/engine-view/out/denial_host_release"
+          if [[ ! -d "$host/shader_lib" ]]; then
+            revision="$(tools/denial-termux lock flutter.revision)"
+            src="$RUNNER_TEMP/flutter-shader-src"
+            rm -rf -- "$src"
+            git init --quiet "$src"
+            git -C "$src" fetch --quiet --depth=1 --filter=blob:none \
+              https://github.com/denialwm/flutter.git "$revision"
+            git -C "$src" sparse-checkout init --cone
+            git -C "$src" sparse-checkout set engine/src/flutter/impeller/compiler/shader_lib
+            git -C "$src" checkout --quiet FETCH_HEAD
+            cp -a -- "$src/engine/src/flutter/impeller/compiler/shader_lib" "$host/shader_lib"
+          fi
+
       - name: Restore executable modes for engine tools
         run: |
           set -euo pipefail
