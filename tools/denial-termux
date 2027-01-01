@@ -3,6 +3,7 @@ set -euo pipefail
 export LC_ALL=C
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+TOOL="$SCRIPT_DIR/$(basename -- "${BASH_SOURCE[0]}")"
 ROOT="${DENIAL_TERMUX_ROOT:-$(cd -- "$SCRIPT_DIR/.." && pwd)}"
 
 usage() {
@@ -14,16 +15,533 @@ Commands:
   cache-key engine|settings
                      Print the deterministic 64-hex SHA-256 build cache key
   sysroot --out DIR  Populate a Termux aarch64 sysroot in DIR
+  engine --out DIR   Build and stage the Denial Flutter engine view and manifest
+  verify-engine DIR  Verify the staged target engine, exports and host compiler
 
 Environment:
   DENIAL_TERMUX_ROOT Directory holding packaging/termux and settings
                      (default: this checkout's root)
+  DENIAL_TERMUX_CACHE_ROOT
+                     Persistent engine/sysroot cache
+                     (default: ${XDG_CACHE_HOME:-$HOME/.cache}/denial/termux)
+  DENIAL_TERMUX_SYSROOT
+                     Reuse an existing Termux sysroot instead of provisioning one
+  DENIAL_TERMUX_NDK  Android NDK r30 root (else ANDROID_NDK* from the environment)
+  DENIAL_TERMUX_DEPOT_TOOLS
+                     depot_tools directory (else gclient from PATH)
+  DENIAL_TERMUX_JOBS  Explicit Ninja parallelism
 EOF
 }
 
 die() {
   printf 'denial-termux: %s\n' "$*" >&2
   exit 1
+}
+
+verify_engine_dir() {
+  local dir="$1"
+  local view_dir=""
+  local target_output=""
+  local target_engine=""
+
+  if [[ -f "$dir/engine-view/out/denial_linux_arm64_release/libflutter_engine.so" ]]; then
+    view_dir="$dir/engine-view"
+    target_output="$view_dir/out/denial_linux_arm64_release"
+  elif [[ -f "$dir/out/denial_linux_arm64_release/libflutter_engine.so" ]]; then
+    view_dir="$dir"
+    target_output="$view_dir/out/denial_linux_arm64_release"
+  elif [[ -f "$dir/libflutter_engine.so" ]]; then
+    target_output="$dir"
+  else
+    die "missing target engine in $dir"
+  fi
+  target_engine="$target_output/libflutter_engine.so"
+
+  command -v readelf >/dev/null 2>&1 || die "missing required command: readelf"
+  command -v nm >/dev/null 2>&1 || die "missing required command: nm"
+
+  local header
+  header="$(readelf -h "$target_engine" 2>/dev/null)" \
+    || die "cannot read ELF header: $target_engine"
+  grep -Eq 'Class:[[:space:]]+ELF64' <<<"$header" \
+    || die "target engine is not ELF64: $target_engine"
+  grep -Eq 'Machine:[[:space:]]+AArch64' <<<"$header" \
+    || die "target engine is not AArch64: $target_engine"
+
+  local needed
+  needed="$(readelf -d "$target_engine" 2>/dev/null || true)"
+  if grep -Eq '\(NEEDED\).*\[(libc\.so\.6|libm\.so\.6|libpthread\.so\.0|libdl\.so\.2|librt\.so\.1|libresolv\.so\.2)\]' <<<"$needed"; then
+    die "target engine depends on glibc libraries: $target_engine"
+  fi
+
+  local symbols
+  symbols="$(nm -D --defined-only "$target_engine" 2>/dev/null | awk '{ print $3 }')" \
+    || die "cannot read target engine dynamic symbols: $target_engine"
+  local symbol
+  for symbol in \
+    FlutterEngineGetProcAddresses \
+    DenialFlutterEngineRequestFrameForExternalTextures \
+    DenialFlutterEngineScheduleFrameForExternalTextures; do
+    grep -Fxq "$symbol" <<<"$symbols" \
+      || die "target engine missing required Denial export: $symbol"
+  done
+
+  local -a candidates=(
+    "$target_output/clang_x64/gen_snapshot"
+    "$target_output/gen_snapshot"
+  )
+  if [[ -n "$view_dir" ]]; then
+    candidates+=(
+      "$view_dir/out/denial_host_release/clang_x64/gen_snapshot"
+      "$view_dir/out/denial_host_release/gen_snapshot"
+    )
+  fi
+  local candidate
+  local host_compiler=""
+  for candidate in "${candidates[@]}"; do
+    if [[ -f "$candidate" && -x "$candidate" ]]; then
+      host_compiler="$candidate"
+      break
+    fi
+  done
+  [[ -n "$host_compiler" ]] || die "host compiler tool gen_snapshot is missing"
+}
+
+prepare_engine_checkout() {
+  local cache_root="$1"
+  local checkout="$2"
+  local repo="$3"
+  local revision="$4"
+  local depot_tools="$5"
+  local base_path="$depot_tools:$PATH"
+  local vpython_root="$cache_root/vpython"
+  local patch
+
+  install -d -m 0755 "$cache_root"
+  if [[ ! -d "$checkout/.git" ]]; then
+    rm -rf -- "$checkout"
+    git init --quiet "$checkout"
+    git -C "$checkout" remote add origin "$repo"
+  fi
+  if [[ "$(git -C "$checkout" remote get-url origin 2>/dev/null || true)" != "$repo" ]]; then
+    git -C "$checkout" remote set-url origin "$repo"
+  fi
+
+  # Leave a previously patched checkout clean before synchronizing sources.
+  while IFS= read -r patch; do
+    if git -C "$checkout" apply --reverse --check "$patch" 2>/dev/null; then
+      git -C "$checkout" apply --reverse "$patch"
+    fi
+  done < <(find "$ROOT/packaging/termux/patches/flutter" -maxdepth 1 -type f -name '*.patch' | sort -r)
+
+  if ! git -C "$checkout" cat-file -e "$revision^{commit}" 2>/dev/null; then
+    git -C "$checkout" fetch --no-tags --depth=1 --filter=blob:none origin "$revision"
+  fi
+  git -C "$checkout" checkout --quiet --detach "$revision"
+  git -C "$checkout" reset --hard --quiet "$revision"
+
+  cat >"$checkout/.gclient" <<EOF
+solutions = [
+  {
+    "managed": False,
+    "name": ".",
+    "url": "$repo",
+    "deps_file": "DEPS",
+    "safesync_url": "",
+    "custom_deps": {
+      "engine/src/fuchsia/sdk/linux": None,
+      "engine/src/third_party/google_fonts_for_unit_tests": None,
+      "engine/src/flutter/third_party/java/openjdk": None,
+    },
+    "custom_vars": {
+      "setup_githooks": False,
+      "use_cipd_goma": False,
+      "download_emsdk": False,
+      "download_dart_sdk": False,
+      "download_linux_deps": False,
+      "download_fuchsia_sdk": False,
+      "download_android_deps": False,
+      "download_windows_deps": False,
+      "download_fuchsia_deps": False,
+    },
+  },
+]
+EOF
+  install -d -m 0755 "$vpython_root"
+  (
+    cd "$checkout"
+    PATH="$base_path" DEPOT_TOOLS_UPDATE=0 VPYTHON_VIRTUALENV_ROOT="$vpython_root" \
+      gclient sync --no-history --nohooks
+  )
+  (
+    cd "$checkout"
+    PATH="$base_path" DEPOT_TOOLS_UPDATE=0 VPYTHON_VIRTUALENV_ROOT="$vpython_root" \
+      gclient runhooks
+  )
+  [[ "$(git -C "$checkout" rev-parse HEAD)" == "$revision" ]] \
+    || die "Denial Flutter checkout did not stay at $revision"
+
+  while IFS= read -r patch; do
+    if git -C "$checkout" apply --reverse --check "$patch" 2>/dev/null; then
+      continue
+    fi
+    git -C "$checkout" apply --check "$patch" \
+      || die "Termux patch does not apply: $(basename -- "$patch")"
+    git -C "$checkout" apply "$patch"
+  done < <(find "$ROOT/packaging/termux/patches/flutter" -maxdepth 1 -type f -name '*.patch' | sort)
+}
+
+stage_build_output() {
+  local source="$1"
+  local destination="$2"
+  local item
+
+  install -d -m 0755 "$destination"
+  for item in \
+    libflutter_engine.so \
+    icudtl.dat \
+    font-subset \
+    impellerc \
+    dart-sdk \
+    gen \
+    flutter_patched_sdk \
+    flutter_linux; do
+    if [[ -e "$source/$item" ]]; then
+      cp -a -- "$source/$item" "$destination/$item"
+    fi
+  done
+}
+
+write_engine_manifest() {
+  local entry="$1"
+  local cache_key="$2"
+  local flutter_revision="$3"
+  local flutter_repository="$4"
+
+  python3 - "$entry" "$cache_key" "$flutter_revision" "$flutter_repository" <<'PY'
+import hashlib
+import json
+import pathlib
+import sys
+
+entry = pathlib.Path(sys.argv[1])
+cache_key, revision, repository = sys.argv[2], sys.argv[3], sys.argv[4]
+
+
+def digest(relative: str) -> dict[str, str]:
+    path = entry / relative
+    if not path.is_file():
+        raise SystemExit(f"denial-termux: missing staged artifact: {relative}")
+    return {
+        "path": relative,
+        "sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
+    }
+
+
+manifest = {
+    "schema_version": 1,
+    "cache_key": cache_key,
+    "flutter": {"repository": repository, "revision": revision},
+    "target_engine": digest(
+        "engine-view/out/denial_linux_arm64_release/libflutter_engine.so"
+    ),
+    "host_engine": digest(
+        "engine-view/out/denial_host_release/libflutter_engine.so"
+    ),
+    "host_compilers": {
+        "gen_snapshot": digest(
+            "engine-view/out/denial_host_release/gen_snapshot"
+        ),
+        "target_clang_x64_gen_snapshot": digest(
+            "engine-view/out/denial_linux_arm64_release/clang_x64/gen_snapshot"
+        ),
+    },
+}
+(entry / "manifest.json").write_text(
+    json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+)
+PY
+}
+
+build_engine_entry() {
+  local cache_root="$1"
+  local key="$2"
+  local entry="$3"
+  local sysroot
+  local ndk
+  local toolchain
+  local vulkan_include
+  local stubs="$ROOT/packaging/termux/stubs"
+  local depot_tools="${DENIAL_TERMUX_DEPOT_TOOLS:-}"
+  local flutter_repository
+  local flutter_revision
+  local checkout="$cache_root/checkout"
+  local build_root="$cache_root/build"
+  local source_root="$checkout/engine/src"
+  local checkout_depot="$source_root/flutter/third_party/depot_tools"
+  local base_path="$PATH"
+  local vpython_root="$cache_root/vpython"
+  local jobs
+
+  install -d -m 0755 "$cache_root" "$cache_root/engine" "$build_root"
+  if command -v flock >/dev/null 2>&1; then
+    local lock_fd
+    exec {lock_fd}>"$cache_root/build.lock"
+    flock "$lock_fd"
+  fi
+  if [[ -f "$entry/manifest.json" && -d "$entry/engine-view/out" ]] \
+    && ( verify_engine_dir "$entry" >/dev/null 2>&1 ); then
+    return 0
+  fi
+
+  if [[ -n "${DENIAL_TERMUX_SYSROOT:-}" ]]; then
+    sysroot="$DENIAL_TERMUX_SYSROOT"
+    [[ -d "$sysroot/usr/include" ]] \
+      || die "DENIAL_TERMUX_SYSROOT is not a Termux sysroot: $sysroot"
+  else
+    sysroot="$cache_root/sysroot"
+    local sysroot_input
+    sysroot_input="$(sha256sum "$ROOT/packaging/termux/sysroot.toml" | awk '{ print $1 }')"
+    if [[ ! -f "$cache_root/sysroot.input.sha256" \
+      || "$(cat "$cache_root/sysroot.input.sha256")" != "$sysroot_input" \
+      || ! -d "$sysroot/usr/include" \
+      || ! -e "$sysroot/data/data/com.termux/files/usr" ]]; then
+      "$TOOL" sysroot --out "$sysroot"
+      printf '%s\n' "$sysroot_input" >"$cache_root/sysroot.input.sha256"
+    fi
+  fi
+
+  ndk="${DENIAL_TERMUX_NDK:-${ANDROID_NDK:-${ANDROID_NDK_HOME:-${ANDROID_NDK_ROOT:-}}}}"
+  [[ -n "$ndk" && -d "$ndk" ]] \
+    || die "Android NDK not found; set ANDROID_NDK to NDK r30"
+  toolchain="$ndk/toolchains/llvm/prebuilt/linux-x86_64"
+  [[ -x "$toolchain/bin/clang" && -x "$toolchain/bin/clang++" ]] \
+    || die "Android NDK toolchain is missing clang: $toolchain"
+  vulkan_include="$toolchain/sysroot/usr/include"
+  [[ -d "$vulkan_include" ]] \
+    || die "Android NDK sysroot headers are missing: $vulkan_include"
+  [[ -d "$stubs" ]] || die "missing Termux stub headers: $stubs"
+
+  if [[ -z "$depot_tools" ]]; then
+    if command -v gclient >/dev/null 2>&1; then
+      depot_tools="$(cd -- "$(dirname -- "$(command -v gclient)")" && pwd)"
+    else
+      die "missing gclient; install depot_tools or set DENIAL_TERMUX_DEPOT_TOOLS"
+    fi
+  fi
+  [[ -x "$depot_tools/gclient" ]] \
+    || die "depot_tools is missing gclient: $depot_tools"
+
+  flutter_repository="$("$TOOL" lock flutter.repository)"
+  flutter_revision="$("$TOOL" lock flutter.revision)"
+  prepare_engine_checkout \
+    "$cache_root" "$checkout" "$flutter_repository" "$flutter_revision" "$depot_tools"
+
+  [[ -x "$source_root/flutter/tools/gn" ]] \
+    || die "missing Flutter engine tools/gn: $source_root/flutter/tools/gn"
+  if [[ ! -d "$checkout_depot" ]]; then
+    die "synchronized depot_tools is missing: $checkout_depot"
+  fi
+  base_path="$checkout_depot/.cipd_bin:$checkout_depot:$PATH"
+  install -d -m 0755 "$vpython_root"
+  jobs="${DENIAL_TERMUX_JOBS:-$(nproc)}"
+
+  local -a host_gn=(
+    --runtime-mode=release
+    --enable-fontconfig
+    --no-goma
+    --no-backtrace
+    --clang
+    --lto
+    --no-enable-unittests
+    --no-build-embedder-examples
+    --no-prebuilt-dart-sdk
+    --no-build-glfw-shell
+    --slimpeller
+    --gn-args=shell_enable_vulkan=true
+    --gn-args=test_enable_vulkan=false
+    --gn-args=skia_use_vulkan=true
+    --out-dir="$build_root"
+    --target-dir=denial_host_release
+  )
+  local -a target_gn=(
+    --linux
+    --linux-cpu=arm64
+    --runtime-mode=release
+    --enable-fontconfig
+    --no-goma
+    --no-backtrace
+    --clang
+    --lto
+    --no-enable-unittests
+    --no-build-embedder-examples
+    --no-prebuilt-dart-sdk
+    --no-build-glfw-shell
+    --target-toolchain "$toolchain"
+    --slimpeller
+    --gn-args=shell_enable_vulkan=true
+    --gn-args=test_enable_vulkan=false
+    --gn-args=skia_use_vulkan=true
+    --gn-args=symbol_level=0
+    --gn-args=arm_use_neon=false
+    --gn-args=arm_optionally_use_neon=true
+    --gn-args=dart_include_wasm_opt=false
+    --gn-args=dart_platform_sdk=false
+    --gn-args=is_desktop_linux=false
+    --gn-args=use_default_linux_sysroot=false
+    --gn-args=skia_use_perfetto=false
+    --gn-args="custom_sysroot=\"$sysroot\""
+    --gn-args=is_termux=true
+    --gn-args=is_termux_host=false
+    --gn-args=termux_api_level=26
+    '--gn-args=extra_ldflags=["-lEGL", "-lGLESv2", "-llog"]'
+    --gn-args="extra_cflags=[\"-I$vulkan_include\", \"-I$stubs\", \"-D__ANDROID_UNAVAILABLE_SYMBOLS_ARE_WEAK__\"]"
+    --gn-args="extra_cflags_cc=[\"-I$vulkan_include\", \"-I$stubs\", \"-D__ANDROID_UNAVAILABLE_SYMBOLS_ARE_WEAK__\", \"-Wno-newline-eof\"]"
+    --out-dir="$build_root"
+    --target-dir=denial_linux_arm64_release
+  )
+
+  (
+    cd "$source_root"
+    PATH="$base_path" DEPOT_TOOLS_UPDATE=0 VPYTHON_VIRTUALENV_ROOT="$vpython_root" \
+      ./flutter/tools/gn "${host_gn[@]}"
+  )
+  (
+    cd "$source_root"
+    PATH="$base_path" DEPOT_TOOLS_UPDATE=0 VPYTHON_VIRTUALENV_ROOT="$vpython_root" \
+      ./flutter/tools/gn "${target_gn[@]}"
+  )
+
+  local host_out="$build_root/out/denial_host_release"
+  local target_out="$build_root/out/denial_linux_arm64_release"
+  local -a host_targets=(
+    libflutter_engine.so
+    dart_sdk
+    flutter/sky/packages/sky_engine:sky_engine
+    flutter_patched_sdk/platform_strong.dill
+    gen_snapshot
+    flutter/shell/platform/linux:publish_headers_linux
+    flutter/tools/font_subset:font_subset
+  )
+  local -a target_targets=(
+    libflutter_engine.so
+    flutter/sky/packages/sky_engine:sky_engine
+    flutter_patched_sdk/platform_strong.dill
+    gen_snapshot
+    clang_x64/gen_snapshot
+    impellerc
+    flutter/shell/platform/linux:publish_headers_linux
+    flutter/tools/font_subset:font_subset
+  )
+  PATH="$base_path" DEPOT_TOOLS_UPDATE=0 VPYTHON_VIRTUALENV_ROOT="$vpython_root" \
+    ninja -C "$host_out" -j "$jobs" "${host_targets[@]}"
+  PATH="$base_path" DEPOT_TOOLS_UPDATE=0 VPYTHON_VIRTUALENV_ROOT="$vpython_root" \
+    ninja -C "$target_out" -j "$jobs" "${target_targets[@]}"
+
+  [[ -f "$host_out/libflutter_engine.so" ]] \
+    || die "host engine library was not built: $host_out/libflutter_engine.so"
+  [[ -f "$target_out/libflutter_engine.so" ]] \
+    || die "target engine library was not built: $target_out/libflutter_engine.so"
+  [[ -x "$host_out/gen_snapshot" ]] \
+    || die "host gen_snapshot was not built: $host_out/gen_snapshot"
+  [[ -x "$target_out/clang_x64/gen_snapshot" ]] \
+    || die "target host gen_snapshot was not built: $target_out/clang_x64/gen_snapshot"
+
+  local staging_entry
+  staging_entry="$(mktemp -d -- "$cache_root/engine/.${key}.XXXXXX")"
+  stage_build_output "$host_out" "$staging_entry/engine-view/out/denial_host_release" \
+    || { rm -rf --one-file-system -- "$staging_entry"; die "failed to stage host engine output"; }
+  stage_build_output "$target_out" "$staging_entry/engine-view/out/denial_linux_arm64_release" \
+    || { rm -rf --one-file-system -- "$staging_entry"; die "failed to stage target engine output"; }
+
+  local staged_host="$staging_entry/engine-view/out/denial_host_release"
+  local staged_target="$staging_entry/engine-view/out/denial_linux_arm64_release"
+  install -d -m 0755 "$staged_host/clang_x64" "$staged_target/clang_x64"
+  install -m 0755 "$host_out/gen_snapshot" "$staged_host/gen_snapshot"
+  if [[ -x "$host_out/clang_x64/gen_snapshot" ]]; then
+    install -m 0755 "$host_out/clang_x64/gen_snapshot" "$staged_host/clang_x64/gen_snapshot"
+  else
+    install -m 0755 "$host_out/gen_snapshot" "$staged_host/clang_x64/gen_snapshot"
+  fi
+  install -m 0755 "$target_out/clang_x64/gen_snapshot" "$staged_target/gen_snapshot"
+  install -m 0755 "$target_out/clang_x64/gen_snapshot" "$staged_target/clang_x64/gen_snapshot"
+
+  write_engine_manifest "$staging_entry" "$key" "$flutter_revision" "$flutter_repository" \
+    || { rm -rf --one-file-system -- "$staging_entry"; die "failed to write engine manifest"; }
+  if ! ( verify_engine_dir "$staging_entry" >/dev/null 2>&1 ); then
+    ( verify_engine_dir "$staging_entry" ) || true
+    rm -rf --one-file-system -- "$staging_entry"
+    die "built Termux engine failed verification: $entry"
+  fi
+  rm -rf --one-file-system -- "$entry"
+  mv -- "$staging_entry" "$entry"
+}
+
+stage_engine_output() {
+  local source="$1"
+  local out="$2"
+  local parent
+  local base
+  local staging
+
+  [[ -n "$out" && "$out" != "/" ]] || die "refusing engine output path: $out"
+  parent="$(dirname -- "$out")"
+  base="$(basename -- "$out")"
+  install -d -m 0755 "$parent"
+  staging="$(mktemp -d -- "$parent/.${base}.XXXXXX")"
+  install -d -m 0755 "$staging/engine-view"
+  cp -a -- "$source/engine-view/out" "$staging/engine-view/out" \
+    || { rm -rf --one-file-system -- "$staging"; die "failed to copy engine view"; }
+  ln -s -- "$CACHE_ROOT/checkout" "$staging/engine-view/flutter"
+  cp -- "$source/manifest.json" "$staging/manifest.json" \
+    || { rm -rf --one-file-system -- "$staging"; die "failed to copy engine manifest"; }
+  if ! ( verify_engine_dir "$staging" >/dev/null 2>&1 ); then
+    ( verify_engine_dir "$staging" ) || true
+    rm -rf --one-file-system -- "$staging"
+    die "staged engine view failed verification"
+  fi
+  rm -rf --one-file-system -- "$out"
+  mv -- "$staging" "$out"
+}
+
+engine_command() {
+  local out=""
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --out)
+        [[ $# -ge 2 ]] || die "--out requires DIR"
+        out="$2"
+        shift 2
+        ;;
+      --out=*)
+        out="${1#--out=}"
+        shift
+        ;;
+      -h | --help)
+        usage
+        return 0
+        ;;
+      *)
+        die "unknown engine option: $1"
+        ;;
+    esac
+  done
+  [[ -n "$out" ]] || die "engine requires --out DIR"
+  out="${out%/}"
+  [[ -n "$out" && "$out" != "/" ]] || die "refusing engine output path: $out"
+
+  CACHE_ROOT="${DENIAL_TERMUX_CACHE_ROOT:-${XDG_CACHE_HOME:-${HOME:?HOME is required}/.cache}/denial/termux}"
+  local key
+  key="$("$TOOL" cache-key engine)"
+  local entry="$CACHE_ROOT/engine/$key"
+  if [[ -f "$entry/manifest.json" && -d "$entry/engine-view/out" ]] \
+    && ( verify_engine_dir "$entry" >/dev/null 2>&1 ); then
+    stage_engine_output "$entry" "$out"
+    return 0
+  fi
+  build_engine_entry "$CACHE_ROOT" "$key" "$entry"
+  verify_engine_dir "$entry"
+  stage_engine_output "$entry" "$out"
 }
 
 command -v python3 >/dev/null 2>&1 || die "missing required command: python3"
@@ -125,6 +643,7 @@ if kind == "engine":
     add_value("flutter_for_termux.repository", flutter_for_termux.get("repository"))
     add_value("flutter_for_termux.revision", flutter_for_termux.get("revision"))
     add_dir(root / "packaging" / "termux" / "patches" / "flutter", "patches/flutter")
+    add_dir(root / "packaging" / "termux" / "stubs", "stubs")
     add_file(root / "packaging" / "termux" / "sysroot.toml", "sysroot.toml")
 else:
     add("schema_version", str(lock.get("schema_version", 1)))
@@ -179,6 +698,13 @@ sysroot)
   fi
   [[ -f "$sysroot_py" ]] || die "missing sysroot extractor"
   python3 "$sysroot_py" --toml "$toml_path" --out "$out" ${extra[@]+"${extra[@]}"}
+  ;;
+engine)
+  engine_command "$@"
+  ;;
+verify-engine)
+  [[ $# -eq 1 ]] || die "usage: denial-termux verify-engine DIR"
+  verify_engine_dir "$1"
   ;;
 -h | --help | help)
   usage

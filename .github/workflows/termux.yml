@@ -1,0 +1,131 @@
+name: Termux bionic port
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - termux-chameleon-port
+      - main
+
+permissions:
+  contents: read
+
+concurrency:
+  group: termux-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  engine:
+    name: Build Termux bionic Flutter engine
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    env:
+      DENIAL_TERMUX_CACHE_ROOT: ${{ github.workspace }}/.termux-cache
+      DENIAL_TERMUX_SYSROOT: ${{ runner.temp }}/termux-sysroot
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up Python
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: '3.12'
+
+      - name: Compute engine cache key
+        id: engine-key
+        run: |
+          set -euo pipefail
+          key="$(tools/denial-termux cache-key engine)"
+          echo "key=$key" >> "$GITHUB_OUTPUT"
+
+      - name: Restore engine cache
+        id: engine-cache
+        uses: actions/cache/restore@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        with:
+          path: .termux-cache/engine
+          key: denial-termux-engine-${{ steps.engine-key.outputs.key }}
+
+      - name: Install build dependencies
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ninja-build unzip
+
+      - name: Install Android NDK r30
+        run: |
+          set -euo pipefail
+          ndk_dir="$RUNNER_TEMP/android-ndk-r30"
+          if [[ ! -x "$ndk_dir/toolchains/llvm/prebuilt/linux-x86_64/bin/clang" ]]; then
+            curl -fsSL -o "$RUNNER_TEMP/android-ndk-r30-linux.zip" \
+              https://dl.google.com/android/repository/android-ndk-r30-linux.zip
+            echo "5107f898313790e449e87eee2183d9a20602dee9  $RUNNER_TEMP/android-ndk-r30-linux.zip" | sha1sum -c -
+            unzip -q "$RUNNER_TEMP/android-ndk-r30-linux.zip" -d "$RUNNER_TEMP"
+            rm -f "$RUNNER_TEMP/android-ndk-r30-linux.zip"
+          fi
+          if [[ ! -d "$ndk_dir" ]]; then
+            ndk_dir="$(find "$RUNNER_TEMP" -mindepth 1 -maxdepth 1 -type d -name 'android-ndk-*' | head -n 1)"
+          fi
+          test -x "$ndk_dir/toolchains/llvm/prebuilt/linux-x86_64/bin/clang"
+          echo "ANDROID_NDK=$ndk_dir" >> "$GITHUB_ENV"
+
+      - name: Ensure depot_tools is available
+        run: |
+          set -euo pipefail
+          if ! command -v gclient >/dev/null 2>&1; then
+            depot_dir="$RUNNER_TEMP/depot_tools"
+            if [[ ! -d "$depot_dir" ]]; then
+              git clone --depth=1 \
+                https://chromium.googlesource.com/chromium/tools/depot_tools.git \
+                "$depot_dir"
+            fi
+            echo "$depot_dir" >> "$GITHUB_PATH"
+          fi
+
+      - name: Provision Termux sysroot
+        run: tools/denial-termux sysroot --out "$DENIAL_TERMUX_SYSROOT"
+
+      - name: Build Termux bionic Flutter engine
+        run: tools/denial-termux engine --out "$RUNNER_TEMP/engine"
+
+      - name: Verify engine artifacts
+        run: |
+          set -euo pipefail
+          tools/denial-termux verify-engine "$RUNNER_TEMP/engine"
+          target="$RUNNER_TEMP/engine/engine-view/out/denial_linux_arm64_release/libflutter_engine.so"
+          test -f "$target"
+          readelf -h "$target" | grep -Eq 'Machine:[[:space:]]+AArch64'
+          for symbol in \
+            FlutterEngineGetProcAddresses \
+            DenialFlutterEngineRequestFrameForExternalTextures \
+            DenialFlutterEngineScheduleFrameForExternalTextures; do
+            nm -D --defined-only "$target" \
+              | awk -v symbol="$symbol" '$3 == symbol { found = 1 } END { exit !found }'
+          done
+          if readelf -d "$target" | grep -q 'libc\.so\.6'; then
+            echo "target engine depends on glibc" >&2
+            exit 1
+          fi
+
+      - name: Save engine cache
+        if: steps.engine-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        with:
+          path: .termux-cache/engine
+          key: denial-termux-engine-${{ steps.engine-key.outputs.key }}
+
+      - name: Prepare engine artifact
+        run: |
+          set -euo pipefail
+          artifact="$RUNNER_TEMP/engine-artifact"
+          rm -rf -- "$artifact"
+          mkdir -p -- "$artifact/engine-view"
+          cp -a -- "$RUNNER_TEMP/engine/engine-view/out" "$artifact/engine-view/out"
+          cp -- "$RUNNER_TEMP/engine/manifest.json" "$artifact/manifest.json"
+
+      - name: Upload engine view and manifest
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: termux-engine
+          path: ${{ runner.temp }}/engine-artifact
+          if-no-files-found: error
+          retention-days: 14

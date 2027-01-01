@@ -15,12 +15,14 @@ ROOT = Path(__file__).resolve().parent.parent
 TOOL = ROOT / "tools" / "denial-termux"
 
 
-def run_tool(*args, root=None):
+def run_tool(*args, root=None, env_extra=None):
     env = dict(os.environ)
     if root is None:
         env.pop("DENIAL_TERMUX_ROOT", None)
     else:
         env["DENIAL_TERMUX_ROOT"] = str(root)
+    if env_extra:
+        env.update(env_extra)
     return subprocess.run(
         [str(TOOL), *args],
         env=env,
@@ -248,6 +250,116 @@ class DenialTermuxTest(unittest.TestCase):
         self.assertEqual(
             sorted(second_data["aarch64"]["packages"]), ["fake-a", "fake-b"]
         )
+
+    DENIAL_EXPORTS = (
+        "FlutterEngineGetProcAddresses",
+        "DenialFlutterEngineRequestFrameForExternalTextures",
+        "DenialFlutterEngineScheduleFrameForExternalTextures",
+    )
+
+    @unittest.skipUnless(shutil.which("clang"), "clang is required")
+    def build_engine_so(self, output, symbols):
+        source = output.parent / "exports.c"
+        source.write_text(
+            "\n".join(f"void {name}(void) {{}}" for name in symbols) + "\n"
+        )
+        subprocess.run(
+            [
+                "clang",
+                "--target=aarch64-linux-android26",
+                "-shared",
+                "-fPIC",
+                "-nostdlib",
+                "-Wl,--hash-style=gnu",
+                "-Wl,-soname,libflutter_engine.so",
+                "-o",
+                str(output),
+                str(source),
+            ],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+
+    @unittest.skipUnless(shutil.which("clang"), "clang is required")
+    def make_engine_tree(self, symbols, host_compiler=True):
+        root = self.tempdir()
+        output = root / "engine-view" / "out" / "denial_linux_arm64_release"
+        output.mkdir(parents=True)
+        self.build_engine_so(output / "libflutter_engine.so", symbols)
+        if host_compiler:
+            tool = output / "clang_x64" / "gen_snapshot"
+            tool.parent.mkdir(parents=True)
+            tool.write_text("#!/bin/sh\nexit 0\n")
+            tool.chmod(0o755)
+        return root
+
+    @unittest.skipUnless(shutil.which("clang"), "clang is required")
+    def test_engine_stages_cached_view_and_manifest(self):
+        cache = self.tempdir()
+        key = run_tool("cache-key", "engine").stdout.strip()
+        entry = cache / "engine" / key
+        target = entry / "engine-view" / "out" / "denial_linux_arm64_release"
+        host = entry / "engine-view" / "out" / "denial_host_release"
+        target.mkdir(parents=True)
+        host.mkdir(parents=True)
+        self.build_engine_so(target / "libflutter_engine.so", self.DENIAL_EXPORTS)
+        (host / "libflutter_engine.so").write_bytes(
+            (target / "libflutter_engine.so").read_bytes()
+        )
+        for tool in (target / "clang_x64" / "gen_snapshot", host / "gen_snapshot"):
+            tool.parent.mkdir(parents=True, exist_ok=True)
+            tool.write_text("#!/bin/sh\nexit 0\n")
+            tool.chmod(0o755)
+        manifest = {
+            "schema_version": 1,
+            "cache_key": key,
+            "target_engine": {"sha256": "0" * 64},
+        }
+        (entry / "manifest.json").write_text(json.dumps(manifest))
+        (cache / "checkout").mkdir()
+        out = self.tempdir() / "engine"
+        result = run_tool(
+            "engine",
+            "--out",
+            str(out),
+            env_extra={"DENIAL_TERMUX_CACHE_ROOT": str(cache)},
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stderr, "")
+        self.assertTrue(
+            (out / "engine-view" / "out" / "denial_linux_arm64_release"
+             / "libflutter_engine.so").is_file()
+        )
+        self.assertEqual(
+            os.readlink(out / "engine-view" / "flutter"), str(cache / "checkout")
+        )
+        self.assertEqual(json.loads((out / "manifest.json").read_text()), manifest)
+        verified = run_tool("verify-engine", str(out))
+        self.assertEqual(verified.returncode, 0, verified.stderr)
+
+    @unittest.skipUnless(shutil.which("clang"), "clang is required")
+    def test_verify_engine_rejects_missing_denial_exports(self):
+        for missing in self.DENIAL_EXPORTS:
+            with self.subTest(missing=missing):
+                symbols = [s for s in self.DENIAL_EXPORTS if s != missing]
+                root = self.make_engine_tree(symbols)
+                result = run_tool("verify-engine", str(root))
+                self.assertNotEqual(result.returncode, 0, result.stdout)
+                self.assertIn(missing, result.stderr)
+
+    @unittest.skipUnless(shutil.which("clang"), "clang is required")
+    def test_verify_engine_accepts_aarch64_bionic_with_denial_exports(self):
+        root = self.make_engine_tree(self.DENIAL_EXPORTS)
+        result = run_tool("verify-engine", str(root))
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    @unittest.skipUnless(shutil.which("clang"), "clang is required")
+    def test_verify_engine_requires_host_compiler(self):
+        root = self.make_engine_tree(self.DENIAL_EXPORTS, host_compiler=False)
+        result = run_tool("verify-engine", str(root))
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn("gen_snapshot", result.stderr)
 
 
 if __name__ == "__main__":
