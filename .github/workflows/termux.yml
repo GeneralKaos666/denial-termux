@@ -238,6 +238,14 @@ jobs:
           name: termux-engine
           path: ${{ runner.temp }}/engine
 
+      - name: Restore executable modes for engine tools
+        run: |
+          set -euo pipefail
+          find "$RUNNER_TEMP/engine/engine-view/out" -type f \
+            \( -name gen_snapshot -o -name impellerc -o -name font-subset \
+               -o -name dart -o -name dartvm -o -name dartaotruntime \) \
+            -exec chmod +x {} +
+
       - name: Compute Flutter SDK cache key
         id: sdk-key
         run: |
