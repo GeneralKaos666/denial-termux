@@ -245,9 +245,27 @@ def _extract(out: pathlib.Path, deb: pathlib.Path) -> None:
     subprocess.run(["dpkg-deb", "-x", str(deb), str(out)], check=True)
 
 
-def _tree_hash(out: pathlib.Path) -> str:
+def _prepare_out(out: pathlib.Path) -> None:
+    if len(out.parts) <= 1:
+        raise ValueError(f'refusing to wipe sysroot output path: "{out}"')
+    if not out.exists():
+        out.mkdir(parents=True)
+        return
+    if not out.is_dir():
+        raise ValueError(f'sysroot output is not a directory: "{out}"')
+    for child in out.iterdir():
+        if child.is_symlink() or child.is_file():
+            child.unlink()
+        else:
+            shutil.rmtree(child)
+
+
+def _tree_hash(out: pathlib.Path, exclude: pathlib.Path | None = None) -> str:
+    excluded = exclude.resolve() if exclude is not None else None
     digest = hashlib.sha256()
     for path in sorted(out.rglob("*")):
+        if excluded is not None and path.resolve() == excluded:
+            continue
         if path.is_symlink():
             digest.update(f"L:{path.relative_to(out)}:{os.readlink(path)}\n".encode())
         elif path.is_file():
@@ -302,7 +320,7 @@ def populate(toml_path: pathlib.Path, out: pathlib.Path, arch: str, lock_path: p
     selected = _resolve(source_indexes, global_index, provides)
     log(f"resolved {len(selected)} packages")
 
-    out.mkdir(parents=True, exist_ok=True)
+    _prepare_out(out)
     with tempfile.TemporaryDirectory() as tmp:
         tmp_path = pathlib.Path(tmp)
         downloads: dict[str, pathlib.Path] = {}
@@ -341,7 +359,7 @@ def populate(toml_path: pathlib.Path, out: pathlib.Path, arch: str, lock_path: p
     if lib_dir.is_dir():
         (lib_dir / "libpthread.a").write_bytes(b"INPUT(-lc)")
 
-    _write_lock(lock_path, arch, selected, _tree_hash(out))
+    _write_lock(lock_path, arch, selected, _tree_hash(out, exclude=lock_path))
 
 
 def main(argv: list[str] | None = None) -> int:

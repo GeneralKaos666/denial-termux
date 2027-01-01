@@ -137,7 +137,7 @@ class DenialTermuxTest(unittest.TestCase):
         self.assertTrue(required.issubset(packages), sorted(required - packages))
 
     @unittest.skipUnless(shutil.which("dpkg-deb"), "dpkg-deb is required")
-    def test_sysroot_extracts_debs_and_writes_lock(self):
+    def make_fake_sysroot_repo(self):
         root = self.tempdir()
         repo = root / "repo"
         dist_dir = repo / "dists" / "stable" / "main" / "binary-aarch64"
@@ -195,7 +195,9 @@ class DenialTermuxTest(unittest.TestCase):
             'dist = "stable"\n'
             'pkgs = ["fake-a"]\n'
         )
-        out = root / "sysroot"
+        return root, toml_path
+
+    def run_sysroot_extract(self, toml_path, out):
         lock = out / "sysroot.lock.json"
         result = subprocess.run(
             [
@@ -213,6 +215,12 @@ class DenialTermuxTest(unittest.TestCase):
             check=False,
         )
         self.assertEqual(result.returncode, 0, result.stderr)
+        return lock
+
+    def test_sysroot_extracts_debs_and_writes_lock(self):
+        root, toml_path = self.make_fake_sysroot_repo()
+        out = root / "sysroot"
+        lock = self.run_sysroot_extract(toml_path, out)
         usr = out / "usr"
         payload = out / "data" / "data" / "com.termux" / "files" / "usr"
         self.assertTrue(usr.is_symlink())
@@ -224,6 +232,21 @@ class DenialTermuxTest(unittest.TestCase):
         locked = json.loads(lock.read_text())
         self.assertEqual(
             sorted(locked["aarch64"]["packages"]), ["fake-a", "fake-b"]
+        )
+
+    def test_sysroot_rerun_same_out_keeps_tree_hash_deterministic(self):
+        root, toml_path = self.make_fake_sysroot_repo()
+        out = root / "sysroot"
+        first_lock = self.run_sysroot_extract(toml_path, out)
+        first_hash = json.loads(first_lock.read_text())["aarch64"]["tree_hash"]
+
+        (out / "stale-file").write_text("stale\n")
+        second_lock = self.run_sysroot_extract(toml_path, out)
+        second_data = json.loads(second_lock.read_text())
+        self.assertEqual(second_data["aarch64"]["tree_hash"], first_hash)
+        self.assertFalse((out / "stale-file").exists())
+        self.assertEqual(
+            sorted(second_data["aarch64"]["packages"]), ["fake-a", "fake-b"]
         )
 
 
