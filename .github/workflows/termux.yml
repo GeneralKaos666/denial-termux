@@ -245,6 +245,10 @@ jobs:
             \( -name gen_snapshot -o -name impellerc -o -name font-subset \
                -o -name dart -o -name dartvm -o -name dartaotruntime \) \
             -exec chmod +x {} +
+          host="$RUNNER_TEMP/engine/engine-view/out/denial_host_release"
+          if [[ ! -f "$host/libflutter_linux_gtk.so" ]]; then
+            cp -- "$host/libflutter_engine.so" "$host/libflutter_linux_gtk.so"
+          fi
 
       - name: Compute Flutter SDK cache key
         id: sdk-key
