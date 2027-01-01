@@ -1,0 +1,193 @@
+#!/usr/bin/env bash
+set -euo pipefail
+export LC_ALL=C
+
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+ROOT="${DENIAL_TERMUX_ROOT:-$(cd -- "$SCRIPT_DIR/.." && pwd)}"
+
+usage() {
+  cat <<'EOF'
+Usage: tools/denial-termux COMMAND
+
+Commands:
+  lock PATH          Print a value from packaging/termux/source-lock.json
+  cache-key engine|settings
+                     Print the deterministic 64-hex SHA-256 build cache key
+  sysroot --out DIR  Populate a Termux aarch64 sysroot in DIR
+
+Environment:
+  DENIAL_TERMUX_ROOT Directory holding packaging/termux and settings
+                     (default: this checkout's root)
+EOF
+}
+
+die() {
+  printf 'denial-termux: %s\n' "$*" >&2
+  exit 1
+}
+
+command -v python3 >/dev/null 2>&1 || die "missing required command: python3"
+
+command_name="${1:-}"
+if [[ $# -gt 0 ]]; then
+  shift
+fi
+
+case "$command_name" in
+lock)
+  [[ $# -eq 1 ]] || die "usage: denial-termux lock PATH"
+  python3 - "$ROOT/packaging/termux/source-lock.json" "$1" <<'PY'
+import json
+import sys
+
+lock_path, dotted = sys.argv[1], sys.argv[2]
+try:
+    with open(lock_path, encoding="utf-8") as handle:
+        value = json.load(handle)
+except OSError as error:
+    sys.stderr.write(f"denial-termux: cannot read source lock: {error}\n")
+    sys.exit(1)
+for part in dotted.split("."):
+    if not isinstance(value, dict) or part not in value:
+        sys.stderr.write(f"denial-termux: unknown lock path: {dotted}\n")
+        sys.exit(1)
+    value = value[part]
+if isinstance(value, bool):
+    print("true" if value else "false")
+elif isinstance(value, (dict, list)):
+    print(json.dumps(value, sort_keys=True, separators=(",", ":")))
+else:
+    print(value)
+PY
+  ;;
+cache-key)
+  [[ $# -eq 1 ]] || die "usage: denial-termux cache-key engine|settings"
+  case "$1" in
+    engine | settings) ;;
+    *) die "unknown cache-key input: $1" ;;
+  esac
+  python3 - "$ROOT" "$1" <<'PY'
+import hashlib
+import json
+import pathlib
+import sys
+
+root = pathlib.Path(sys.argv[1])
+kind = sys.argv[2]
+lock_path = root / "packaging" / "termux" / "source-lock.json"
+try:
+    lock = json.loads(lock_path.read_text(encoding="utf-8"))
+except (OSError, ValueError) as error:
+    sys.stderr.write(f"denial-termux: cannot read source lock: {error}\n")
+    sys.exit(1)
+
+digest = hashlib.sha256()
+
+
+def add(label: str, data: bytes | str) -> None:
+    if isinstance(data, str):
+        data = data.encode("utf-8")
+    digest.update(label.encode("utf-8"))
+    digest.update(b"\0")
+    digest.update(len(data).to_bytes(8, "big"))
+    digest.update(data)
+
+
+def add_value(label: str, value) -> None:
+    add(label, json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=True))
+
+
+def add_file(path: pathlib.Path, label: str) -> None:
+    try:
+        add(label, path.read_bytes())
+    except FileNotFoundError:
+        add(label, b"<missing>")
+
+
+def add_dir(directory: pathlib.Path, label: str) -> None:
+    if not directory.is_dir():
+        add(label, b"<missing>")
+        return
+    files = sorted(path for path in directory.rglob("*") if path.is_file())
+    add(label + ".count", str(len(files)))
+    for path in files:
+        relative = path.relative_to(directory).as_posix()
+        add(label + ":" + relative, path.read_bytes())
+
+
+flutter = lock.get("flutter") or {}
+flutter_for_termux = lock.get("flutter_for_termux") or {}
+
+if kind == "engine":
+    add("schema_version", str(lock.get("schema_version", 1)))
+    add_value("flutter.repository", flutter.get("repository"))
+    add_value("flutter.revision", flutter.get("revision"))
+    add_value("flutter_for_termux.repository", flutter_for_termux.get("repository"))
+    add_value("flutter_for_termux.revision", flutter_for_termux.get("revision"))
+    add_dir(root / "packaging" / "termux" / "patches" / "flutter", "patches/flutter")
+    add_file(root / "packaging" / "termux" / "sysroot.toml", "sysroot.toml")
+else:
+    add("schema_version", str(lock.get("schema_version", 1)))
+    add_value("flutter_for_termux.repository", flutter_for_termux.get("repository"))
+    add_value("flutter_for_termux.revision", flutter_for_termux.get("revision"))
+    add_value("settings.override", lock.get("settings"))
+    add_file(root / "settings" / "SOURCE_LOCK.json", "settings/SOURCE_LOCK.json")
+    add_dir(root / "packaging" / "termux" / "patches" / "settings", "patches/settings")
+    add_file(root / "packaging" / "termux" / "sysroot.toml", "sysroot.toml")
+
+print(digest.hexdigest())
+PY
+  ;;
+sysroot)
+  out=""
+  extra=()
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --out)
+        [[ $# -ge 2 ]] || die "--out requires DIR"
+        out="$2"
+        shift 2
+        ;;
+      --out=*)
+        out="${1#--out=}"
+        shift
+        ;;
+      -h | --help)
+        usage
+        exit 0
+        ;;
+      --lock | --arch | --toml)
+        [[ $# -ge 2 ]] || die "$1 requires a value"
+        extra+=("$1" "$2")
+        shift 2
+        ;;
+      --lock=* | --arch=* | --toml=*)
+        extra+=("$1")
+        shift
+        ;;
+      *)
+        die "unknown sysroot option: $1"
+        ;;
+    esac
+  done
+  [[ -n "$out" ]] || die "sysroot requires --out DIR"
+  toml_path="$ROOT/packaging/termux/sysroot.toml"
+  [[ -f "$toml_path" ]] || die "missing sysroot definition: $toml_path"
+  sysroot_py="$ROOT/packaging/termux/sysroot.py"
+  if [[ ! -f "$sysroot_py" ]]; then
+    sysroot_py="$SCRIPT_DIR/../packaging/termux/sysroot.py"
+  fi
+  [[ -f "$sysroot_py" ]] || die "missing sysroot extractor"
+  python3 "$sysroot_py" --toml "$toml_path" --out "$out" ${extra[@]+"${extra[@]}"}
+  ;;
+-h | --help | help)
+  usage
+  ;;
+"")
+  usage >&2
+  exit 2
+  ;;
+*)
+  die "unknown command: $command_name"
+  ;;
+esac

@@ -1,0 +1,231 @@
+#!/usr/bin/env python3
+"""Contract tests for tools/denial-termux."""
+
+import hashlib
+import json
+import os
+import shutil
+import subprocess
+import tempfile
+import tomllib
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+TOOL = ROOT / "tools" / "denial-termux"
+
+
+def run_tool(*args, root=None):
+    env = dict(os.environ)
+    if root is None:
+        env.pop("DENIAL_TERMUX_ROOT", None)
+    else:
+        env["DENIAL_TERMUX_ROOT"] = str(root)
+    return subprocess.run(
+        [str(TOOL), *args],
+        env=env,
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+
+
+class DenialTermuxTest(unittest.TestCase):
+    def setUp(self):
+        self._tempdirs = []
+
+    def tearDown(self):
+        for path in reversed(self._tempdirs):
+            shutil.rmtree(path, ignore_errors=True)
+
+    def tempdir(self):
+        path = Path(tempfile.mkdtemp())
+        self._tempdirs.append(path)
+        return path
+
+    def make_root(self, patch="# base\n", settings_lock=None, source_lock=None):
+        root = self.tempdir()
+        pkg = root / "packaging" / "termux"
+        (pkg / "patches" / "flutter").mkdir(parents=True)
+        (pkg / "patches" / "settings").mkdir(parents=True)
+        shutil.copy(ROOT / "packaging" / "termux" / "source-lock.json", pkg / "source-lock.json")
+        shutil.copy(ROOT / "packaging" / "termux" / "sysroot.toml", pkg / "sysroot.toml")
+        (pkg / "patches" / "flutter" / "termux-engine.patch").write_text(patch)
+        (pkg / "patches" / "settings" / ".gitkeep").write_text("")
+        (root / "settings").mkdir()
+        if settings_lock is None:
+            settings_lock = (ROOT / "settings" / "SOURCE_LOCK.json").read_text()
+        (root / "settings" / "SOURCE_LOCK.json").write_text(settings_lock)
+        if source_lock is not None:
+            (pkg / "source-lock.json").write_text(source_lock)
+        return root
+
+    def test_lock_values(self):
+        expected = {
+            "flutter.revision": "d427f684692103d52943240a392c0d009e91987c",
+            "flutter_for_termux.revision": "8ec83ba8c39f47e956b4a982520ccf1a325566c9",
+            "chameleon.minimum_package_version": "0.2.0",
+        }
+        for path, value in expected.items():
+            result = run_tool("lock", path)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(result.stdout.strip(), value)
+
+    def test_cache_key_engine_is_64_hex_and_deterministic(self):
+        first = run_tool("cache-key", "engine")
+        second = run_tool("cache-key", "engine")
+        self.assertEqual(first.returncode, 0, first.stderr)
+        self.assertEqual(second.returncode, 0, second.stderr)
+        key = first.stdout.strip()
+        self.assertRegex(key, r"^[0-9a-f]{64}$")
+        self.assertEqual(key, second.stdout.strip())
+
+    def test_cache_key_engine_changes_with_flutter_patch(self):
+        root = self.make_root(patch="# patch v1\n")
+        first = run_tool("cache-key", "engine", root=root)
+        self.assertEqual(first.returncode, 0, first.stderr)
+        patch = root / "packaging" / "termux" / "patches" / "flutter" / "termux-engine.patch"
+        patch.write_text("# patch v2\n")
+        second = run_tool("cache-key", "engine", root=root)
+        self.assertEqual(second.returncode, 0, second.stderr)
+        self.assertNotEqual(first.stdout.strip(), second.stdout.strip())
+
+        # A settings lock change must not disturb the engine key.
+        lock = root / "settings" / "SOURCE_LOCK.json"
+        lock.write_text(lock.read_text() + "\n")
+        third = run_tool("cache-key", "engine", root=root)
+        self.assertEqual(third.returncode, 0, third.stderr)
+        self.assertEqual(second.stdout.strip(), third.stdout.strip())
+
+    def test_cache_key_settings_changes_with_settings_lock(self):
+        root = self.make_root()
+        first = run_tool("cache-key", "settings", root=root)
+        repeat = run_tool("cache-key", "settings", root=root)
+        self.assertEqual(first.returncode, 0, first.stderr)
+        self.assertEqual(repeat.returncode, 0, repeat.stderr)
+        self.assertRegex(first.stdout.strip(), r"^[0-9a-f]{64}$")
+        self.assertEqual(first.stdout.strip(), repeat.stdout.strip())
+
+        lock = root / "settings" / "SOURCE_LOCK.json"
+        data = json.loads(lock.read_text())
+        data["denial_apps"]["revision"] = "0" * 40
+        lock.write_text(json.dumps(data, indent=2) + "\n")
+        second = run_tool("cache-key", "settings", root=root)
+        self.assertEqual(second.returncode, 0, second.stderr)
+        self.assertNotEqual(first.stdout.strip(), second.stdout.strip())
+
+    def test_sysroot_toml_packages(self):
+        data = tomllib.loads((ROOT / "packaging" / "termux" / "sysroot.toml").read_text())
+        sysroot = data.get("sysroot", data)
+        packages = set()
+        for section in sysroot.values():
+            if isinstance(section, dict):
+                packages.update(section.get("pkgs", []))
+        required = {
+            "libseat",
+            "libinput",
+            "libudev-zero",
+            "libandroid-stub",
+            "libdrm",
+            "libglvnd",
+            "vulkan-loader-generic",
+            "libwayland",
+            "libxkbcommon",
+            "fontconfig",
+            "dbus",
+        }
+        self.assertTrue(required.issubset(packages), sorted(required - packages))
+
+    @unittest.skipUnless(shutil.which("dpkg-deb"), "dpkg-deb is required")
+    def test_sysroot_extracts_debs_and_writes_lock(self):
+        root = self.tempdir()
+        repo = root / "repo"
+        dist_dir = repo / "dists" / "stable" / "main" / "binary-aarch64"
+        dist_dir.mkdir(parents=True)
+        pool = repo / "pool" / "main" / "f" / "fake"
+        pool.mkdir(parents=True)
+
+        entries = []
+        for name, depends in (("fake-a", "fake-b"), ("fake-b", None)):
+            build = root / f"build-{name}"
+            (build / "DEBIAN").mkdir(parents=True)
+            (build / "DEBIAN").chmod(0o755)
+            payload = build / "data" / "data" / "com.termux" / "files" / "usr" / "lib" / "pkgconfig"
+            payload.mkdir(parents=True)
+            (payload / f"{name}.pc").write_text(f"Name: {name}\nVersion: 1.0\n")
+            control = [
+                f"Package: {name}",
+                "Version: 1.0",
+                "Architecture: aarch64",
+                "Maintainer: test <test@example.com>",
+                f"Description: {name}",
+            ]
+            if depends:
+                control.append(f"Depends: {depends}")
+            (build / "DEBIAN" / "control").write_text("\n".join(control) + "\n")
+            deb = pool / f"{name}_1.0_aarch64.deb"
+            subprocess.run(
+                ["dpkg-deb", "--build", str(build), str(deb)],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            blob = deb.read_bytes()
+            entries.append(
+                "\n".join(
+                    [
+                        f"Package: {name}",
+                        "Version: 1.0",
+                        "Architecture: aarch64",
+                        f"Filename: pool/main/f/fake/{deb.name}",
+                        f"Size: {len(blob)}",
+                        f"SHA256: {hashlib.sha256(blob).hexdigest()}",
+                        *(["Depends: fake-b"] if depends else []),
+                        f"Description: {name}",
+                    ]
+                )
+            )
+        (dist_dir / "Packages").write_text("\n\n".join(entries) + "\n")
+
+        toml_path = root / "sysroot.toml"
+        toml_path.write_text(
+            "schema_version = 1\n\n"
+            "[sysroot.termux-main]\n"
+            f'repo = "file://{repo}/"\n'
+            'dist = "stable"\n'
+            'pkgs = ["fake-a"]\n'
+        )
+        out = root / "sysroot"
+        lock = out / "sysroot.lock.json"
+        result = subprocess.run(
+            [
+                "python3",
+                str(ROOT / "packaging" / "termux" / "sysroot.py"),
+                "--toml",
+                str(toml_path),
+                "--out",
+                str(out),
+                "--lock",
+                str(lock),
+            ],
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        usr = out / "usr"
+        payload = out / "data" / "data" / "com.termux" / "files" / "usr"
+        self.assertTrue(usr.is_symlink())
+        self.assertEqual(os.readlink(usr), "data/data/com.termux/files/usr")
+        self.assertTrue((usr / "lib" / "pkgconfig").is_dir())
+        self.assertTrue((usr / "lib" / "pkgconfig" / "fake-a.pc").is_file())
+        self.assertTrue((usr / "lib" / "pkgconfig" / "fake-b.pc").is_file())
+        self.assertEqual(payload.resolve(), (out / "data/data/com.termux/files/usr").resolve())
+        locked = json.loads(lock.read_text())
+        self.assertEqual(
+            sorted(locked["aarch64"]["packages"]), ["fake-a", "fake-b"]
+        )
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

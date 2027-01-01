@@ -1,0 +1,14 @@
+{
+  "schema_version": 1,
+  "flutter": {
+    "repository": "https://github.com/denialwm/flutter.git",
+    "revision": "d427f684692103d52943240a392c0d009e91987c"
+  },
+  "flutter_for_termux": {
+    "repository": "https://github.com/GeneralKaos666/flutter-for-termux.git",
+    "revision": "8ec83ba8c39f47e956b4a982520ccf1a325566c9"
+  },
+  "chameleon": {
+    "minimum_package_version": "0.2.0"
+  }
+}
