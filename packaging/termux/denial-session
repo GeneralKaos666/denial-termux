@@ -1,0 +1,186 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+die() {
+  printf 'denial-session: %s\n' "$*" >&2
+  exit 1
+}
+
+launcher_path="$(readlink -f -- "${BASH_SOURCE[0]}")" \
+  || die 'could not resolve the installed launcher path'
+launcher_bin="$(dirname -- "$launcher_path")"
+package_prefix="$(dirname -- "$launcher_bin")"
+readonly launcher_path launcher_bin package_prefix
+
+# Chameleon sets up the device layer preloads and shims for the session. Run
+# under it so deniald sees the standard interfaces Chameleon exposes.
+if [[ -z "${CHAMELEON_INIT:-}" ]]; then
+  command -v chameleon >/dev/null 2>&1 \
+    || die 'chameleon is required to start a Denial session'
+  exec chameleon "$launcher_path" --inside-chameleon "$@"
+fi
+
+readonly DEFAULT_BUNDLE="$package_prefix/opt/denial/bundle"
+readonly DEFAULT_SETTINGS="$package_prefix/opt/denial/bin/denial-settings"
+readonly DEFAULT_CONFIG="$package_prefix/opt/denial/etc/session.conf"
+readonly DEFAULT_OUTPUT_CONFIG="$package_prefix/opt/denial/etc/outputs.conf"
+readonly DENIALD="$package_prefix/opt/denial/bin/deniald"
+readonly DENIALCTL="$package_prefix/opt/denial/bin/denialctl"
+
+resolve_override() {
+  local name="$1"
+  local default_value="$2"
+  local configured="${!name:-}"
+
+  if [[ -n "$configured" ]]; then
+    [[ "$configured" == /* ]] \
+      || die "$name must be an absolute path: $configured"
+    printf '%s\n' "$configured"
+  else
+    printf '%s\n' "$default_value"
+  fi
+}
+
+CONFIG_FILE="$(resolve_override DENIAL_SESSION_CONFIG "$DEFAULT_CONFIG")"
+readonly CONFIG_FILE
+
+if [[ -r "$CONFIG_FILE" ]]; then
+  # This is a shell-compatible machine and user configuration.
+  # shellcheck source=/dev/null
+  source "$CONFIG_FILE"
+elif [[ -n "${DENIAL_SESSION_CONFIG:-}" ]]; then
+  die "session configuration is not readable: $CONFIG_FILE"
+fi
+
+bundle="$(resolve_override DENIAL_FLUTTER_BUNDLE "$DEFAULT_BUNDLE")"
+settings_binary="$(resolve_override DENIAL_SETTINGS_BINARY "$DEFAULT_SETTINGS")"
+output_config="$(resolve_override DENIAL_OUTPUT_CONFIG "$DEFAULT_OUTPUT_CONFIG")"
+readonly bundle settings_binary output_config
+
+shell_profile="${DENIAL_SHELL_PROFILE:-desktop}"
+case "$shell_profile" in
+  mobile | desktop) ;;
+  *) die "DENIAL_SHELL_PROFILE must be mobile or desktop, got: $shell_profile" ;;
+esac
+export DENIAL_SHELL_PROFILE="$shell_profile"
+
+: "${DENIAL_NO_VULKAN:=1}"
+: "${DENIAL_POLKIT_AGENT:=0}"
+export DENIAL_NO_VULKAN DENIAL_POLKIT_AGENT
+export DENIAL_SETTINGS_BINARY="$settings_binary"
+export DENIAL_CONTROL_TOOL="${DENIAL_CONTROL_TOOL:-$DENIALCTL}"
+
+resolve_drm_device() {
+  if [[ -n "${DENIAL_DRM_DEVICE:-}" ]]; then
+    printf '%s\n' "$DENIAL_DRM_DEVICE"
+    return
+  fi
+  if [[ -n "${CHAMELEON_DRM_CARD:-}" ]]; then
+    printf '/dev/dri/card%s\n' "$CHAMELEON_DRM_CARD"
+    return
+  fi
+  local candidate
+  for candidate in /dev/dri/card[0-9]*; do
+    if [[ -e "$candidate" ]]; then
+      printf '%s\n' "$candidate"
+      return
+    fi
+  done
+  printf '/dev/dri/card0\n'
+}
+
+resolve_render_device() {
+  if [[ -n "${DENIAL_RENDER_DEVICE:-}" ]]; then
+    printf '%s\n' "$DENIAL_RENDER_DEVICE"
+    return
+  fi
+  if [[ -n "${CHAMELEON_DRM_RENDER:-}" ]]; then
+    printf '/dev/dri/renderD%s\n' "$CHAMELEON_DRM_RENDER"
+  fi
+}
+
+drm_device="$(resolve_drm_device)"
+render_device="$(resolve_render_device)"
+readonly drm_device render_device
+
+[[ -f "$DENIALD" && -x "$DENIALD" ]] \
+  || die "missing compositor: $DENIALD"
+
+check_mode=0
+denial_forwarded=()
+for argument in "$@"; do
+  case "$argument" in
+    --check) check_mode=1 ;;
+    --inside-chameleon) ;;
+    *) denial_forwarded+=("$argument") ;;
+  esac
+done
+
+if [[ "$check_mode" == 1 ]]; then
+  printf 'ok  %-16s %s\n' 'compositor' "$DENIALD"
+  printf 'ok  %-16s %s\n' 'session config' "$CONFIG_FILE"
+  printf 'ok  %-16s %s\n' 'Flutter bundle' "$bundle"
+  printf 'ok  %-16s %s\n' 'settings' "$DENIAL_SETTINGS_BINARY"
+  printf 'ok  %-16s %s\n' 'control tool' "$DENIAL_CONTROL_TOOL"
+  printf 'ok  %-16s %s\n' 'output config' "$output_config"
+  printf 'ok  %-16s %s\n' 'DRM device' "$drm_device"
+  printf 'ok  %-16s %s\n' 'render device' "${render_device:-none}"
+  printf 'ok  %-16s %s\n' 'shell profile' "$DENIAL_SHELL_PROFILE"
+  printf 'ok  %-16s %s\n' 'restart status' '75'
+  exit 0
+fi
+
+# Termux has no Xwayland, systemd user manager, logind or Polkit stack, and
+# the first milestone never uses them.
+denial_args=(
+  --device "$drm_device"
+)
+if [[ -n "$render_device" ]]; then
+  denial_args+=(--render-device "$render_device")
+fi
+denial_args+=(
+  --output-config "$output_config"
+  --wayland
+  --flutter-bundle "$bundle"
+  --no-xwayland
+  --no-polkit-agent
+)
+if (( ${#denial_forwarded[@]} > 0 )); then
+  denial_args+=("${denial_forwarded[@]}")
+fi
+
+unset DISPLAY WAYLAND_DISPLAY HYPRLAND_INSTANCE_SIGNATURE SWAYSOCK I3SOCK
+unset NO_COLOR WLR_DRM_DEVICES AQ_DRM_DEVICES
+export RUST_BACKTRACE="${RUST_BACKTRACE:-1}"
+export RUST_LOG="${DENIAL_RUST_LOG:-denial=info,smithay=warn}"
+
+# deniald exits with this status to be started again in the same session.
+readonly DENIAL_RESTART_STATUS=75
+denial_pid=''
+
+terminate_denial() {
+  # Ignore re-entrant termination while the child performs its bounded KMS
+  # handoff; restoring SIG_DFL inside Bash's active trap can make Bash resend
+  # that same signal to itself before wait returns.
+  trap '' HUP INT TERM
+  if [[ -n "$denial_pid" ]] && kill -0 "$denial_pid" 2>/dev/null; then
+    kill -TERM "$denial_pid" 2>/dev/null || true
+    wait "$denial_pid" 2>/dev/null || true
+  fi
+  exit 143
+}
+trap terminate_denial HUP INT TERM
+
+denial_status=0
+while true; do
+  "$DENIALD" "${denial_args[@]}" <&0 &
+  denial_pid=$!
+  set +e
+  wait "$denial_pid"
+  denial_status=$?
+  set -e
+  denial_pid=''
+  [[ "$denial_status" == "$DENIAL_RESTART_STATUS" ]] || break
+  printf 'denial-session: restarting Denial\n' >&2
+done
+exit "$denial_status"

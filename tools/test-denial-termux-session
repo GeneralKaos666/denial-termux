@@ -1,0 +1,330 @@
+#!/usr/bin/env python3
+"""Contract tests for packaging/termux/denial-session."""
+
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+LAUNCHER = ROOT / "packaging" / "termux" / "denial-session"
+SESSION_CONF = ROOT / "packaging" / "termux" / "session.conf"
+
+
+def executable(path, contents):
+    path.write_text(contents)
+    path.chmod(0o755)
+
+
+DENIALD_STUB = r'''#!/usr/bin/env python3
+import json
+import os
+import sys
+
+
+def record(message):
+    with open(os.environ["TEST_EVENTS"], "a") as events:
+        events.write(message + "\n")
+
+
+record("deniald:args:" + json.dumps(sys.argv[1:]))
+for key in sorted(k for k in os.environ if k.startswith("DENIAL_")):
+    record(f"deniald:env:{key}={os.environ[key]}")
+if os.environ.get("TEST_MODE") == "restart":
+    marker = os.environ["TEST_EVENTS"] + ".restarted"
+    if not os.path.exists(marker):
+        open(marker, "w").close()
+        sys.exit(75)
+sys.exit(int(os.environ.get("TEST_STATUS", "0")))
+'''
+
+CHAMELEON_STUB = r'''#!/usr/bin/env python3
+import json
+import os
+import sys
+
+with open(os.environ["TEST_EVENTS"], "a") as events:
+    events.write("chameleon:" + json.dumps(sys.argv[1:]) + "\n")
+'''
+
+SYSTEMCTL_STUB = r'''#!/usr/bin/env python3
+import json
+import os
+import sys
+
+with open(os.environ["TEST_EVENTS"], "a") as events:
+    events.write("systemctl:" + json.dumps(sys.argv[1:]) + "\n")
+sys.exit(1)
+'''
+
+
+def records(events):
+    if not events.exists():
+        return []
+    return events.read_text().splitlines()
+
+
+def find_json(lines, prefix):
+    for line in lines:
+        if line.startswith(prefix):
+            return json.loads(line[len(prefix):])
+    raise AssertionError(f"no record with prefix {prefix!r} in {lines!r}")
+
+
+def find_env(lines):
+    result = {}
+    for line in lines:
+        if line.startswith("deniald:env:"):
+            key, value = line[len("deniald:env:"):].split("=", 1)
+            result[key] = value
+    return result
+
+
+class Fixture:
+    def __init__(self, base, stubs, toolbin, name):
+        self.case = base / name
+        self.prefix = self.case / "prefix"
+        self.events = self.case / "events"
+        bin_dir = self.prefix / "opt" / "denial" / "bin"
+        etc_dir = self.prefix / "opt" / "denial" / "etc"
+        bundle_dir = self.prefix / "opt" / "denial" / "bundle"
+        for directory in (bin_dir, etc_dir, bundle_dir / "data", bundle_dir / "lib"):
+            directory.mkdir(parents=True, exist_ok=True)
+        launcher_dir = self.prefix / "bin"
+        launcher_dir.mkdir(parents=True, exist_ok=True)
+        self.launcher = launcher_dir / "denial-session"
+        shutil.copy2(LAUNCHER, self.launcher)
+        self.launcher.chmod(0o755)
+        self.resolved_prefix = Path(os.path.realpath(self.launcher)).parent.parent
+        self.resolved_launcher = str(Path(os.path.realpath(self.launcher)))
+
+        executable(bin_dir / "deniald", DENIALD_STUB)
+        executable(bin_dir / "denialctl", "#!/bin/sh\nexit 0\n")
+        executable(bin_dir / "denial-settings", "#!/bin/sh\nexit 0\n")
+        shutil.copy2(SESSION_CONF, etc_dir / "session.conf")
+        (etc_dir / "outputs.conf").write_text("")
+        (bundle_dir / "data" / "icudtl.dat").write_bytes(b"")
+        (bundle_dir / "lib" / "libapp.so").write_bytes(b"")
+        (bundle_dir / "lib" / "libflutter_engine.so").write_bytes(b"")
+
+        self.bin_dir = bin_dir
+        self.etc_dir = etc_dir
+        self.bundle_dir = bundle_dir
+        self.env = {
+            key: value
+            for key, value in os.environ.items()
+            if not key.startswith(("DENIAL_", "DENIA_", "CHAMELEON_"))
+        }
+        self.env["PATH"] = f"{stubs}{os.pathsep}{toolbin}"
+        self.env["TEST_EVENTS"] = str(self.events)
+        self.env["HOME"] = str(self.case / "home")
+
+    def run(self, *args, env=None, timeout=10):
+        merged = dict(self.env)
+        if env:
+            merged.update(env)
+        return subprocess.run(
+            [str(self.launcher), *args],
+            env=merged,
+            text=True,
+            capture_output=True,
+            timeout=timeout,
+            check=False,
+        )
+
+
+def main():
+    assert LAUNCHER.is_file(), f"missing launcher: {LAUNCHER}"
+    assert SESSION_CONF.is_file(), f"missing session config: {SESSION_CONF}"
+
+    with tempfile.TemporaryDirectory(prefix="denial-termux-session-") as temporary:
+        base = Path(temporary)
+        stubs = base / "stubs"
+        stubs.mkdir()
+        executable(stubs / "chameleon", CHAMELEON_STUB)
+        executable(stubs / "systemctl", SYSTEMCTL_STUB)
+        assert not (stubs / "Xwayland").exists()
+
+        toolbin = base / "toolbin"
+        toolbin.mkdir()
+        for name in ("bash", "python3", "readlink", "dirname"):
+            source = shutil.which(name)
+            assert source, f"missing host tool: {name}"
+            (toolbin / name).symlink_to(source)
+        assert not (stubs / "Xwayland").exists()
+        assert not (toolbin / "Xwayland").exists()
+
+        def assert_clean(lines):
+            assert not any(line.startswith("systemctl:") for line in lines), lines
+            assert not (stubs / "Xwayland").exists()
+            assert not (toolbin / "Xwayland").exists()
+
+        # Outside Chameleon the launcher hands itself to the Chameleon session
+        # wrapper and never starts the compositor itself.
+        outside = Fixture(base, stubs, toolbin, "outside")
+        result = outside.run()
+        assert result.returncode == 0, (result.returncode, result.stderr)
+        lines = records(outside.events)
+        assert_clean(lines)
+        assert not any(line.startswith("deniald:") for line in lines), lines
+        chameleon = find_json(lines, "chameleon:")
+        assert chameleon == [
+            outside.resolved_launcher,
+            "--inside-chameleon",
+        ], chameleon
+
+        # Inside Chameleon the shifted Chameleon DRM nodes reach deniald, with
+        # the Termux path layout and first-milestone environment defaults.
+        inside = Fixture(base, stubs, toolbin, "inside")
+        result = inside.run(
+            env={
+                "CHAMELEON_INIT": "1",
+                "CHAMELEON_DRM_CARD": "2",
+                "CHAMELEON_DRM_RENDER": "130",
+            }
+        )
+        assert result.returncode == 0, (result.returncode, result.stderr)
+        lines = records(inside.events)
+        assert_clean(lines)
+        assert not any(line.startswith("chameleon:") for line in lines), lines
+        args = find_json(lines, "deniald:args:")
+        expected_args = [
+            "--device",
+            "/dev/dri/card2",
+            "--render-device",
+            "/dev/dri/renderD130",
+            "--output-config",
+            str(inside.resolved_prefix / "opt/denial/etc/outputs.conf"),
+            "--wayland",
+            "--flutter-bundle",
+            str(inside.resolved_prefix / "opt/denial/bundle"),
+            "--no-xwayland",
+            "--no-polkit-agent",
+        ]
+        assert args == expected_args, (args, expected_args)
+        env = find_env(lines)
+        assert env["DENIAL_NO_VULKAN"] == "1", env
+        assert env["DENIAL_POLKIT_AGENT"] == "0", env
+        assert env["DENIAL_SHELL_PROFILE"] == "desktop", env
+        assert env["DENIAL_SETTINGS_BINARY"] == str(
+            inside.resolved_prefix / "opt/denial/bin/denial-settings"
+        ), env
+        assert env["DENIAL_CONTROL_TOOL"] == str(
+            inside.resolved_prefix / "opt/denial/bin/denialctl"
+        ), env
+
+        # DENIAL_DRM_DEVICE wins over the Chameleon card number, and explicit
+        # path overrides replace the packaged layout.
+        custom_session = base / "custom-session.conf"
+        custom_session.write_text(': "${DENIAL_SHELL_PROFILE:=mobile}"\n')
+        override = Fixture(base, stubs, toolbin, "device-override")
+        result = override.run(
+            env={
+                "CHAMELEON_INIT": "1",
+                "CHAMELEON_DRM_CARD": "2",
+                "CHAMELEON_DRM_RENDER": "130",
+                "DENIAL_DRM_DEVICE": "/dev/null",
+                "DENIAL_RENDER_DEVICE": "/dev/zero",
+                "DENIAL_FLUTTER_BUNDLE": str(base / "custom-bundle"),
+                "DENIAL_SETTINGS_BINARY": str(base / "custom-settings"),
+                "DENIAL_OUTPUT_CONFIG": str(base / "custom-outputs.conf"),
+                "DENIAL_SESSION_CONFIG": str(custom_session),
+            }
+        )
+        assert result.returncode == 0, (result.returncode, result.stderr)
+        lines = records(override.events)
+        assert_clean(lines)
+        args = find_json(lines, "deniald:args:")
+        assert args[args.index("--device") + 1] == "/dev/null", args
+        assert args[args.index("--render-device") + 1] == "/dev/zero", args
+        assert args[args.index("--flutter-bundle") + 1] == str(
+            base / "custom-bundle"
+        ), args
+        assert args[args.index("--output-config") + 1] == str(
+            base / "custom-outputs.conf"
+        ), args
+        assert "/dev/dri/card2" not in args, args
+        env = find_env(lines)
+        assert env["DENIAL_SETTINGS_BINARY"] == str(base / "custom-settings"), env
+        assert env["DENIAL_SHELL_PROFILE"] == "mobile", env
+
+        # An explicit DENIAL_NO_VULKAN=0 is preserved for Vulkan diagnostics.
+        vulkan = Fixture(base, stubs, toolbin, "vulkan")
+        result = vulkan.run(
+            env={
+                "CHAMELEON_INIT": "1",
+                "CHAMELEON_DRM_CARD": "2",
+                "CHAMELEON_DRM_RENDER": "130",
+                "DENIAL_NO_VULKAN": "0",
+            }
+        )
+        assert result.returncode == 0, (result.returncode, result.stderr)
+        env = find_env(records(vulkan.events))
+        assert env["DENIAL_NO_VULKAN"] == "0", env
+
+        # --check reports the resolved session without starting deniald.
+        check = Fixture(base, stubs, toolbin, "check")
+        result = check.run(
+            "--check",
+            env={
+                "CHAMELEON_INIT": "1",
+                "CHAMELEON_DRM_CARD": "2",
+                "CHAMELEON_DRM_RENDER": "130",
+            },
+        )
+        assert result.returncode == 0, (result.returncode, result.stderr)
+        assert not records(check.events), records(check.events)
+        assert "/dev/dri/card2" in result.stdout, result.stdout
+        assert "/dev/dri/renderD130" in result.stdout, result.stdout
+        assert str(check.resolved_prefix / "opt/denial/bundle") in result.stdout
+        assert str(
+            check.resolved_prefix / "opt/denial/bin/denial-settings"
+        ) in result.stdout
+
+        # Status 75 restarts deniald in the same session; other statuses end it.
+        restart = Fixture(base, stubs, toolbin, "restart")
+        result = restart.run(
+            env={
+                "CHAMELEON_INIT": "1",
+                "CHAMELEON_DRM_CARD": "2",
+                "CHAMELEON_DRM_RENDER": "130",
+                "TEST_MODE": "restart",
+            }
+        )
+        assert result.returncode == 0, (result.returncode, result.stderr)
+        lines = records(restart.events)
+        assert_clean(lines)
+        launches = [line for line in lines if line.startswith("deniald:args:")]
+        assert len(launches) == 2, lines
+        assert "restarting Denial" in result.stderr, result.stderr
+
+        failing = Fixture(base, stubs, toolbin, "failure")
+        result = failing.run(
+            env={
+                "CHAMELEON_INIT": "1",
+                "CHAMELEON_DRM_CARD": "2",
+                "CHAMELEON_DRM_RENDER": "130",
+                "TEST_STATUS": "42",
+            }
+        )
+        assert result.returncode == 42, (result.returncode, result.stderr)
+        lines = records(failing.events)
+        assert_clean(lines)
+        launches = [line for line in lines if line.startswith("deniald:args:")]
+        assert len(launches) == 1, lines
+
+        print(
+            "PASS: termux launcher re-execs chameleon, passes shifted DRM nodes "
+            "and Termux paths, honors overrides and --check, and restarts on 75"
+        )
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except AssertionError as error:
+        print(f"FAIL: {error}", file=sys.stderr)
+        sys.exit(1)
