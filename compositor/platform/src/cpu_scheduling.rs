@@ -65,8 +65,14 @@ const PRIORITY_GUARD_INTERVALS: [Duration; 4] = [
 /// guard checks a thread until it is this old and never again after.
 const THREAD_SETTLE_AGE: Duration = Duration::from_secs(1);
 
-// Linux kernel ABI scheduling constants; libc omits several of them for Android.
+// Linux/Android kernel ABI scheduling constants; libc omits several of them
+// for Android.
 const SCHED_OTHER: libc::c_int = 0;
+const SCHED_FLAG_RESET_ON_FORK: libc::c_int = 0x01;
+const SCHED_FLAG_KEEP_POLICY: libc::c_int = 0x08;
+const SCHED_FLAG_KEEP_PARAMS: libc::c_int = 0x10;
+const SCHED_FLAG_UTIL_CLAMP_MIN: libc::c_int = 0x20;
+const SCHED_FLAG_UTIL_CLAMP_MAX: libc::c_int = 0x40;
 const RLIMIT_RTTIME: libc::c_int = 15;
 
 struct OutputsVisibilityState {
@@ -1632,6 +1638,27 @@ fn flag_value_enabled(value: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scheduling_abi_constants_match_kernel_abi() {
+        assert_eq!(SCHED_OTHER, 0);
+        assert_eq!(SCHED_FLAG_RESET_ON_FORK, 0x01);
+        assert_eq!(SCHED_FLAG_KEEP_POLICY, 0x08);
+        assert_eq!(SCHED_FLAG_KEEP_PARAMS, 0x10);
+        assert_eq!(SCHED_FLAG_UTIL_CLAMP_MIN, 0x20);
+        assert_eq!(SCHED_FLAG_UTIL_CLAMP_MAX, 0x40);
+        assert_eq!(RLIMIT_RTTIME, 15);
+        #[cfg(target_os = "linux")]
+        {
+            assert_eq!(SCHED_OTHER, libc::SCHED_OTHER);
+            assert_eq!(SCHED_FLAG_RESET_ON_FORK, libc::SCHED_FLAG_RESET_ON_FORK);
+            assert_eq!(SCHED_FLAG_KEEP_POLICY, libc::SCHED_FLAG_KEEP_POLICY);
+            assert_eq!(SCHED_FLAG_KEEP_PARAMS, libc::SCHED_FLAG_KEEP_PARAMS);
+            assert_eq!(SCHED_FLAG_UTIL_CLAMP_MIN, libc::SCHED_FLAG_UTIL_CLAMP_MIN);
+            assert_eq!(SCHED_FLAG_UTIL_CLAMP_MAX, libc::SCHED_FLAG_UTIL_CLAMP_MAX);
+            assert_eq!(RLIMIT_RTTIME as libc::__rlimit_resource_t, libc::RLIMIT_RTTIME);
+        }
+    }
 
     #[test]
     fn the_overrun_report_tells_a_running_thread_from_a_sleeping_one() {
