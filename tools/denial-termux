@@ -471,7 +471,7 @@ build_engine_entry() {
   if ! ( verify_engine_dir "$staging_entry" >/dev/null 2>&1 ); then
     ( verify_engine_dir "$staging_entry" ) || true
     rm -rf --one-file-system -- "$staging_entry"
-    die "built Termux engine failed verification: $entry"
+    die "built Termux engine failed verification: $staging_entry"
   fi
   rm -rf --one-file-system -- "$entry"
   mv -- "$staging_entry" "$entry"
@@ -492,7 +492,9 @@ stage_engine_output() {
   install -d -m 0755 "$staging/engine-view"
   cp -a -- "$source/engine-view/out" "$staging/engine-view/out" \
     || { rm -rf --one-file-system -- "$staging"; die "failed to copy engine view"; }
-  ln -s -- "$CACHE_ROOT/checkout" "$staging/engine-view/flutter"
+  if [[ -d "$CACHE_ROOT/checkout" ]]; then
+    ln -s -- "$CACHE_ROOT/checkout" "$staging/engine-view/flutter"
+  fi
   cp -- "$source/manifest.json" "$staging/manifest.json" \
     || { rm -rf --one-file-system -- "$staging"; die "failed to copy engine manifest"; }
   if ! ( verify_engine_dir "$staging" >/dev/null 2>&1 ); then
@@ -587,6 +589,7 @@ cache-key)
   python3 - "$ROOT" "$1" <<'PY'
 import hashlib
 import json
+import os
 import pathlib
 import sys
 
@@ -645,6 +648,25 @@ if kind == "engine":
     add_dir(root / "packaging" / "termux" / "patches" / "flutter", "patches/flutter")
     add_dir(root / "packaging" / "termux" / "stubs", "stubs")
     add_file(root / "packaging" / "termux" / "sysroot.toml", "sysroot.toml")
+    add_file(root / "tools" / "denial-termux", "tools/denial-termux")
+    add("ndk.toolchain", "linux-x86_64/android-api-26")
+    ndk_source = None
+    for env_name in (
+        "DENIAL_TERMUX_NDK",
+        "ANDROID_NDK",
+        "ANDROID_NDK_HOME",
+        "ANDROID_NDK_ROOT",
+    ):
+        value = os.environ.get(env_name)
+        if not value:
+            continue
+        props = pathlib.Path(value) / "source.properties"
+        if props.is_file():
+            ndk_source = props.read_bytes()
+            break
+    if ndk_source is None:
+        ndk_source = b"pinned:30.0.16248370"
+    add("ndk.source_properties", ndk_source)
 else:
     add("schema_version", str(lock.get("schema_version", 1)))
     add_value("flutter_for_termux.repository", flutter_for_termux.get("repository"))

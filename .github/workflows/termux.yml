@@ -31,20 +31,6 @@ jobs:
         with:
           python-version: '3.12'
 
-      - name: Compute engine cache key
-        id: engine-key
-        run: |
-          set -euo pipefail
-          key="$(tools/denial-termux cache-key engine)"
-          echo "key=$key" >> "$GITHUB_OUTPUT"
-
-      - name: Restore engine cache
-        id: engine-cache
-        uses: actions/cache/restore@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
-        with:
-          path: .termux-cache/engine
-          key: denial-termux-engine-${{ steps.engine-key.outputs.key }}
-
       - name: Install build dependencies
         run: |
           set -euo pipefail
@@ -67,6 +53,20 @@ jobs:
           fi
           test -x "$ndk_dir/toolchains/llvm/prebuilt/linux-x86_64/bin/clang"
           echo "ANDROID_NDK=$ndk_dir" >> "$GITHUB_ENV"
+
+      - name: Compute engine cache key
+        id: engine-key
+        run: |
+          set -euo pipefail
+          key="$(tools/denial-termux cache-key engine)"
+          echo "key=$key" >> "$GITHUB_OUTPUT"
+
+      - name: Restore engine cache
+        id: engine-cache
+        uses: actions/cache/restore@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        with:
+          path: .termux-cache/engine
+          key: denial-termux-engine-${{ steps.engine-key.outputs.key }}
 
       - name: Ensure depot_tools is available
         run: |
