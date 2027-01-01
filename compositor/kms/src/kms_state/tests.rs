@@ -61,6 +61,32 @@ fn the_atlas_keeps_eight_bits_when_any_plane_lacks_ten() {
 }
 
 #[test]
+fn implicit_only_plane_accepts_linear_renderer() {
+    let plane = formats(&[(Fourcc::Xrgb8888, Modifier::Invalid)]);
+    let renderer = formats(&[(Fourcc::Xrgb8888, Modifier::Linear)]);
+    assert_eq!(
+        compatible_scanout_formats(&SCANOUT_FOURCCS, &[&plane], &renderer),
+        vec![AtlasFormat {
+            code: Fourcc::Xrgb8888,
+            modifiers: vec![Modifier::Linear],
+        }]
+    );
+}
+
+#[test]
+fn implicit_only_plane_and_renderer_keep_linear_fallback() {
+    let plane = formats(&[(Fourcc::Xrgb8888, Modifier::Invalid)]);
+    let renderer = formats(&[(Fourcc::Xrgb8888, Modifier::Invalid)]);
+    assert_eq!(
+        compatible_scanout_formats(&SCANOUT_FOURCCS, &[&plane], &renderer),
+        vec![AtlasFormat {
+            code: Fourcc::Xrgb8888,
+            modifiers: vec![Modifier::Linear],
+        }]
+    );
+}
+
+#[test]
 fn zero_framebuffer_property_means_no_predecessor_scanout() {
     assert_eq!(framebuffer_from_property_value(0).unwrap(), None);
 }

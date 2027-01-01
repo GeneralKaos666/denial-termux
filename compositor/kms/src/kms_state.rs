@@ -2367,16 +2367,21 @@ fn compatible_modifiers(
         code,
         modifier: Modifier::Invalid,
     };
+    let linear = Format {
+        code,
+        modifier: Modifier::Linear,
+    };
     if modifiers.is_empty()
         && !plane_formats.is_empty()
         && plane_formats
             .iter()
             .all(|formats| formats.contains(&implicit))
-        && render_formats.contains(&implicit)
+        && (render_formats.contains(&implicit) || render_formats.contains(&linear))
     {
         // GBM may satisfy this through an explicit LINEAR allocation or its
-        // legacy implicit allocation path. Both are safe when every consumer
-        // advertises the implicit format, unlike guessing a vendor modifier.
+        // legacy implicit allocation path. Both are safe when every plane
+        // accepts the implicit format and the renderer advertises either the
+        // implicit format or explicit LINEAR, unlike guessing a vendor modifier.
         modifiers.push(Modifier::Linear);
     }
 
