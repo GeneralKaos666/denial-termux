@@ -1090,7 +1090,6 @@ solutions = [
       "setup_githooks": False,
       "use_cipd_goma": False,
       "download_emsdk": False,
-      "download_dart_sdk": False,
       "download_linux_deps": False,
       "download_fuchsia_sdk": False,
       "download_android_deps": False,
@@ -1299,7 +1298,6 @@ build_engine_entry() {
     --lto
     --no-enable-unittests
     --no-build-embedder-examples
-    --no-prebuilt-dart-sdk
     --no-build-glfw-shell
     --slimpeller
     --gn-args=shell_enable_vulkan=true
@@ -1319,7 +1317,6 @@ build_engine_entry() {
     --lto
     --no-enable-unittests
     --no-build-embedder-examples
-    --no-prebuilt-dart-sdk
     --no-build-glfw-shell
     --target-toolchain "$toolchain"
     --slimpeller
@@ -1329,8 +1326,6 @@ build_engine_entry() {
     --gn-args=symbol_level=0
     --gn-args=arm_use_neon=false
     --gn-args=arm_optionally_use_neon=true
-    --gn-args=dart_include_wasm_opt=false
-    --gn-args=dart_platform_sdk=false
     --gn-args=is_desktop_linux=false
     --gn-args=use_default_linux_sysroot=false
     --gn-args=skia_use_perfetto=false
