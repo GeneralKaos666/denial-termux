@@ -6,6 +6,15 @@ on:
     branches:
       - termux-chameleon-port
       - main
+    paths:
+      - .github/workflows/termux.yml
+      - packaging/termux/**
+      - tools/denial-termux*
+      - tools/verify-denial-termux-package
+      - compositor/**
+      - dart_shell/**
+      - settings/SOURCE_LOCK.json
+      - prebuilt/flutter-engine/SOURCE_LOCK.json
 
 permissions:
   contents: read
@@ -15,6 +24,75 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  guard:
+    name: Guard Termux workflow
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Assert hosted-only read-only workflow
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          from pathlib import Path
+          import re
+
+          workflow = Path(".github/workflows/termux.yml").read_text(encoding="utf-8")
+
+          secret = "secr" + "ets"
+          write = "wri" + "te"
+          forbidden = [
+              "self" + "-hosted",
+              "denial" + "-builder",
+              "google-github-actions/" + "auth",
+              "GOO" + "GLE_APPLICATION_CREDENTIALS",
+              "GC" + "P_" + "SA_KEY",
+              "GC" + "P_" + "CREDENTIALS",
+              "CLOUD" + "SDK_AUTH",
+              "workload_" + "ident" + "ity_provider",
+          ]
+          for token in forbidden:
+              if token in workflow:
+                  raise SystemExit(
+                      f"termux workflow references forbidden token: {token}"
+                  )
+
+          secret_reference = re.compile(r"\b" + secret + r"\." + r"\S+")
+          if secret_reference.search(workflow):
+              raise SystemExit(f"termux workflow references {secret}")
+
+          permission_patterns = (
+              (
+                  rf"(?mi)^\s*[A-Za-z-]+:\s*{write}\s*$",
+                  f"{write} permission",
+              ),
+              (rf"(?mi)\b{write}-all\b", f"{write}-all permission"),
+              (
+                  rf"(?mi)^\s*{secret}\s*:\s*{write}\s*$",
+                  f"{secret} {write} permission",
+              ),
+              (
+                  rf"(?mi)^\s*pull_request_" + "target" + r"\s*:",
+                  "pull_request_" + "target trigger",
+              ),
+          )
+          for pattern, description in permission_patterns:
+              if re.search(pattern, workflow):
+                  raise SystemExit(f"termux workflow grants or uses a {description}")
+
+          runners = re.findall(r"(?m)^\s*runs-on:\s*(.+?)\s*$", workflow)
+          if not runners:
+              raise SystemExit("termux workflow has no runner configuration")
+          for runner in runners:
+              if runner.strip("'\"") != "ubuntu-24.04":
+                  raise SystemExit(
+                      f"termux workflow must use ubuntu-24.04, got: {runner}"
+                  )
+          print("termux workflow safety checks passed")
+          PY
+
   engine:
     name: Build Termux bionic Flutter engine
     runs-on: ubuntu-24.04
