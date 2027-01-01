@@ -25,6 +25,9 @@ Commands:
                      Cross-build Settings and stage it with its assets
   verify-settings DIR
                      Verify the staged Settings binary, ELFs and assets
+  package --engine DIR --bundle DIR --rust DIR --settings DIR --out DIR --version VERSION
+                     Stage and build denial_<VERSION>_aarch64.deb
+  verify --deb FILE  Unpack and verify a built Termux .deb package
 
 Environment:
   DENIAL_TERMUX_ROOT Directory holding packaging/termux and settings
@@ -48,31 +51,27 @@ die() {
   exit 1
 }
 
+ELF_HELPER="$SCRIPT_DIR/lib/denial_termux_elf.py"
+
 verify_aarch64_bionic_elf() {
   local file="$1"
   local label="$2"
-  local header
-  local needed
-  local glibc
-  local gcc_runtime
 
-  command -v readelf >/dev/null 2>&1 || die "missing required command: readelf"
-  header="$(readelf -h "$file" 2>/dev/null)" \
-    || die "cannot read ELF header: $label: $file"
-  grep -Eq 'Class:[[:space:]]+ELF64' <<<"$header" \
-    || die "$label is not ELF64: $file"
-  grep -Eq 'Machine:[[:space:]]+AArch64' <<<"$header" \
-    || die "$label is not AArch64: $file"
-  needed="$(readelf -d "$file" 2>/dev/null || true)"
-  glibc="$(grep -E '\(NEEDED\).*\[(libc\.so\.6|libm\.so\.6|libpthread\.so\.0|libdl\.so\.2|librt\.so\.1|libresolv\.so\.2)\]' <<<"$needed" || true)"
-  if [[ -n "$glibc" ]]; then
-    glibc="$(grep -Eo '\[(libc\.so\.6|libm\.so\.6|libpthread\.so\.0|libdl\.so\.2|librt\.so\.1|libresolv\.so\.2)\]' <<<"$glibc" | tr '\n' ' ')"
-    die "$label depends on glibc libraries: $file ($glibc)"
-  fi
-  gcc_runtime="$(grep -E '\(NEEDED\).*\[libgcc_s\.so\.1\]' <<<"$needed" || true)"
-  if [[ -n "$gcc_runtime" ]]; then
-    die "$label depends on libgcc_s.so.1: $file"
-  fi
+  [[ -f "$ELF_HELPER" ]] || die "missing shared ELF helper: $ELF_HELPER"
+  python3 "$ELF_HELPER" elf "$label" "$file" \
+    || exit 1
+}
+
+verify_denial_engine_symbols() {
+  local file="$1"
+  local label="$2"
+
+  [[ -f "$ELF_HELPER" ]] || die "missing shared ELF helper: $ELF_HELPER"
+  python3 "$ELF_HELPER" symbols "$label" "$file" \
+    FlutterEngineGetProcAddresses \
+    DenialFlutterEngineRequestFrameForExternalTextures \
+    DenialFlutterEngineScheduleFrameForExternalTextures \
+    || exit 1
 }
 
 resolve_engine_paths() {
@@ -105,20 +104,8 @@ verify_engine_dir() {
   target_output="$ENGINE_TARGET_DIR"
   target_engine="$target_output/libflutter_engine.so"
 
-  command -v nm >/dev/null 2>&1 || die "missing required command: nm"
   verify_aarch64_bionic_elf "$target_engine" "target engine"
-
-  local symbols
-  symbols="$(nm -D --defined-only "$target_engine" 2>/dev/null | awk '{ print $3 }')" \
-    || die "cannot read target engine dynamic symbols: $target_engine"
-  local symbol
-  for symbol in \
-    FlutterEngineGetProcAddresses \
-    DenialFlutterEngineRequestFrameForExternalTextures \
-    DenialFlutterEngineScheduleFrameForExternalTextures; do
-    grep -Fxq "$symbol" <<<"$symbols" \
-      || die "target engine missing required Denial export: $symbol"
-  done
+  verify_denial_engine_symbols "$target_engine" "target engine"
 
   local -a candidates=(
     "$target_output/clang_x64/gen_snapshot"
@@ -159,6 +146,8 @@ verify_bundle_dir() {
   fi
   verify_aarch64_bionic_elf "$dir/lib/libapp.so" "bundle libapp.so"
   verify_aarch64_bionic_elf \
+    "$dir/lib/libflutter_engine.so" "bundle libflutter_engine.so"
+  verify_denial_engine_symbols \
     "$dir/lib/libflutter_engine.so" "bundle libflutter_engine.so"
 }
 
@@ -252,16 +241,10 @@ verify_settings_assets() {
 verify_settings_dir() {
   local dir="$1"
   local binary="$dir/denial-settings"
-  local interpreter
 
   [[ -f "$binary" ]] || die "missing Settings binary: $binary"
   [[ -x "$binary" ]] || die "Settings binary is not executable: $binary"
   verify_aarch64_bionic_elf "$binary" "Settings binary"
-  interpreter="$(readelf -l "$binary" 2>/dev/null \
-    | sed -n 's/.*Requesting program interpreter: \(.*\)]/\1/p')"
-  if [[ -n "$interpreter" && "$interpreter" != "/system/bin/linker64" ]]; then
-    die "Settings binary interpreter is $interpreter, expected /system/bin/linker64: $binary"
-  fi
   verify_settings_assets "$dir"
 }
 
@@ -632,6 +615,190 @@ PY
   rm -rf --one-file-system -- "$out"
   mv -- "$staging" "$out"
   trap - EXIT
+}
+
+package_command() {
+  local engine=""
+  local bundle=""
+  local rust=""
+  local settings=""
+  local out=""
+  local version=""
+  local control_in
+  local outputs_conf
+  local launcher
+  local session_conf
+  local prefix_root
+  local staging
+  local engine_library
+  local deb
+  local binary
+
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --engine)
+        [[ $# -ge 2 ]] || die "--engine requires DIR"
+        engine="$2"
+        shift 2
+        ;;
+      --engine=*)
+        engine="${1#--engine=}"
+        shift
+        ;;
+      --bundle)
+        [[ $# -ge 2 ]] || die "--bundle requires DIR"
+        bundle="$2"
+        shift 2
+        ;;
+      --bundle=*)
+        bundle="${1#--bundle=}"
+        shift
+        ;;
+      --rust)
+        [[ $# -ge 2 ]] || die "--rust requires DIR"
+        rust="$2"
+        shift 2
+        ;;
+      --rust=*)
+        rust="${1#--rust=}"
+        shift
+        ;;
+      --settings)
+        [[ $# -ge 2 ]] || die "--settings requires DIR"
+        settings="$2"
+        shift 2
+        ;;
+      --settings=*)
+        settings="${1#--settings=}"
+        shift
+        ;;
+      --out)
+        [[ $# -ge 2 ]] || die "--out requires DIR"
+        out="$2"
+        shift 2
+        ;;
+      --out=*)
+        out="${1#--out=}"
+        shift
+        ;;
+      --version)
+        [[ $# -ge 2 ]] || die "--version requires VERSION"
+        version="$2"
+        shift 2
+        ;;
+      --version=*)
+        version="${1#--version=}"
+        shift
+        ;;
+      -h | --help)
+        usage
+        return 0
+        ;;
+      *)
+        die "unknown package option: $1"
+        ;;
+    esac
+  done
+  [[ -n "$engine" ]] || die "package requires --engine DIR"
+  [[ -n "$bundle" ]] || die "package requires --bundle DIR"
+  [[ -n "$rust" ]] || die "package requires --rust DIR"
+  [[ -n "$settings" ]] || die "package requires --settings DIR"
+  [[ -n "$out" ]] || die "package requires --out DIR"
+  [[ -n "$version" ]] || die "package requires --version VERSION"
+  [[ "$version" =~ ^[0-9][A-Za-z0-9.+:~-]*$ ]] \
+    || die "invalid package version: $version"
+  out="${out%/}"
+  [[ -n "$out" && "$out" != "/" ]] || die "refusing package output path: $out"
+
+  control_in="$ROOT/packaging/termux/deb/control.in"
+  outputs_conf="$ROOT/packaging/arch/outputs.conf"
+  launcher="$ROOT/packaging/termux/denial-session"
+  session_conf="$ROOT/packaging/termux/session.conf"
+  for input in "$control_in" "$outputs_conf" "$launcher" "$session_conf"; do
+    [[ -f "$input" ]] || die "missing package input: $input"
+  done
+  [[ -d "$engine" ]] || die "missing engine directory: $engine"
+  [[ -d "$bundle" ]] || die "missing bundle directory: $bundle"
+  [[ -d "$rust" ]] || die "missing rust directory: $rust"
+  [[ -d "$settings" ]] || die "missing settings directory: $settings"
+
+  verify_engine_dir "$engine"
+  engine_library="$ENGINE_TARGET_DIR/libflutter_engine.so"
+  verify_bundle_dir "$bundle"
+  cmp -s -- "$engine_library" "$bundle/lib/libflutter_engine.so" \
+    || die "bundle libflutter_engine.so does not match verified engine artifact"
+  for binary in deniald denialctl; do
+    [[ -f "$rust/$binary" ]] || die "missing rust binary: $rust/$binary"
+    [[ -x "$rust/$binary" ]] || die "rust binary is not executable: $rust/$binary"
+    verify_aarch64_bionic_elf "$rust/$binary" "compositor $binary"
+  done
+  verify_settings_dir "$settings"
+
+  command -v dpkg-deb >/dev/null 2>&1 || die "missing required command: dpkg-deb"
+  install -d -m 0755 "$out"
+  staging="$(mktemp -d -- "$out/.denial-package.XXXXXX")"
+  chmod 0755 "$staging"
+  cleanup_package_staging() {
+    rm -rf --one-file-system -- "$staging"
+  }
+  trap cleanup_package_staging EXIT
+
+  prefix_root="$staging/data/data/com.termux/files/usr"
+  install -d -m 0755 \
+    "$staging/DEBIAN" \
+    "$prefix_root/bin" \
+    "$prefix_root/opt/denial/bin" \
+    "$prefix_root/opt/denial/bundle/lib" \
+    "$prefix_root/opt/denial/bundle/data" \
+    "$prefix_root/opt/denial/etc" \
+    "$prefix_root/share"
+
+  python3 - "$control_in" "$staging/DEBIAN/control" "$version" <<'PY'
+import pathlib
+import sys
+
+source = pathlib.Path(sys.argv[1])
+destination = pathlib.Path(sys.argv[2])
+version = sys.argv[3]
+text = source.read_text(encoding="utf-8")
+if "@VERSION@" not in text:
+    sys.stderr.write(
+        "denial-termux: control template has no @VERSION@ placeholder\n"
+    )
+    raise SystemExit(1)
+destination.write_text(
+    text.replace("@VERSION@", version, 1), encoding="utf-8"
+)
+PY
+  chmod 0644 "$staging/DEBIAN/control"
+
+  install -m 0755 -- "$launcher" "$prefix_root/bin/denial-session"
+  ln -s -- ../opt/denial/bin/denialctl "$prefix_root/bin/denialctl"
+  ln -s -- ../opt/denial/bin/denial-settings \
+    "$prefix_root/bin/denial-settings"
+  install -m 0755 -- "$rust/deniald" "$prefix_root/opt/denial/bin/deniald"
+  install -m 0755 -- "$rust/denialctl" "$prefix_root/opt/denial/bin/denialctl"
+  install -m 0755 -- "$settings/denial-settings" \
+    "$prefix_root/opt/denial/bin/denial-settings"
+  cp -a -- \
+    "$bundle/lib/libflutter_engine.so" \
+    "$bundle/lib/libapp.so" \
+    "$prefix_root/opt/denial/bundle/lib/"
+  cp -a -- \
+    "$bundle/data/icudtl.dat" \
+    "$bundle/data/flutter_assets" \
+    "$prefix_root/opt/denial/bundle/data/"
+  install -m 0644 -- "$session_conf" \
+    "$prefix_root/opt/denial/etc/session.conf"
+  install -m 0644 -- "$outputs_conf" \
+    "$prefix_root/opt/denial/etc/outputs.conf"
+  cp -a -- "$settings/assets/usr/share/." "$prefix_root/share/"
+
+  deb="$out/denial_${version}_aarch64.deb"
+  rm -f -- "$deb"
+  dpkg-deb --build --root-owner-group "$staging" "$deb"
+  trap - EXIT
+  printf '%s\n' "$deb"
 }
 
 prepare_flutter_sdk() {
@@ -1466,6 +1633,37 @@ verify-settings)
   ;;
 settings)
   settings_command "$@"
+  ;;
+package)
+  package_command "$@"
+  ;;
+verify)
+  deb=""
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --deb)
+        [[ $# -ge 2 ]] || die "--deb requires FILE"
+        deb="$2"
+        shift 2
+        ;;
+      --deb=*)
+        deb="${1#--deb=}"
+        shift
+        ;;
+      -h | --help)
+        usage
+        exit 0
+        ;;
+      *)
+        die "unknown verify option: $1"
+        ;;
+    esac
+  done
+  [[ -n "$deb" ]] || die "verify requires --deb FILE"
+  [[ -f "$deb" ]] || die "missing package: $deb"
+  verifier="$SCRIPT_DIR/verify-denial-termux-package"
+  [[ -x "$verifier" ]] || die "missing package verifier: $verifier"
+  exec "$verifier" --deb "$deb"
   ;;
 -h | --help | help)
   usage

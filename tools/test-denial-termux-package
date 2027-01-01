@@ -1,0 +1,501 @@
+#!/usr/bin/env python3
+"""Contract tests for tools/verify-denial-termux-package."""
+
+import json
+import os
+import shutil
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+VERIFIER = ROOT / "tools" / "verify-denial-termux-package"
+TOOL = ROOT / "tools" / "denial-termux"
+
+PREFIX = Path("data/data/com.termux/files/usr")
+
+ENGINE_SYMBOLS = (
+    "FlutterEngineGetProcAddresses",
+    "DenialFlutterEngineRequestFrameForExternalTextures",
+    "DenialFlutterEngineScheduleFrameForExternalTextures",
+)
+
+ASSETS = (
+    "applications/org.denialwm.Settings.desktop",
+    "applications/org.denialwm.Welcome.desktop",
+    "icons/hicolor/512x512/apps/org.denialwm.Settings.png",
+    "icons/hicolor/512x512/apps/org.denialwm.Settings-dark.png",
+    "licenses/denial/settings/LICENSE.md",
+    "licenses/denial/settings/README.md",
+    "licenses/denial/settings/LICENSES/Apache-2.0.txt",
+    "licenses/denial/settings/LICENSES/GPL-3.0-only.txt",
+    "denial/settings/SOURCE_LOCK.json",
+)
+
+DEFAULT_DEPENDS = (
+    "chameleon (>= 0.2.0), libandroid-stub, libglvnd, "
+    "vulkan-loader-generic, libdrm, libinput, libseat, libudev-zero, "
+    "libwayland, libxkbcommon, fontconfig, dbus, libc++"
+)
+
+DEFAULT_CONTROL = (
+    "Package: denial\n"
+    "Version: 0.0.0+termux.1.1\n"
+    "Architecture: aarch64\n"
+    "Maintainer: GeneralKaos666 <xkiller1177@gmail.com>\n"
+    "Section: x11\n"
+    "Priority: optional\n"
+    f"Depends: {DEFAULT_DEPENDS}\n"
+    "Description: Denial Wayland compositor for Termux\n"
+)
+
+
+DPKG_DEB_STUB = r'''#!/usr/bin/env python3
+import json
+import shutil
+import sys
+from pathlib import Path
+
+args = sys.argv[1:]
+if not args:
+    sys.exit(2)
+
+if "--extract" in args or "-x" in args:
+    flag = "--extract" if "--extract" in args else "-x"
+    index = args.index(flag)
+    deb = Path(args[index + 1])
+    destination = Path(args[index + 2])
+    data = json.loads(deb.read_text(encoding="utf-8"))
+    source = Path(data["root"])
+    destination.mkdir(parents=True, exist_ok=True)
+    shutil.copytree(source, destination, symlinks=True, dirs_exist_ok=True)
+    sys.exit(0)
+
+if "--field" in args or "-f" in args:
+    flag = "--field" if "--field" in args else "-f"
+    index = args.index(flag)
+    deb = Path(args[index + 1])
+    requested = args[index + 2:]
+    data = json.loads(deb.read_text(encoding="utf-8"))
+    control = data["control"]
+    if not requested:
+        if not control.endswith("\n"):
+            control += "\n"
+        sys.stdout.write(control)
+        sys.exit(0)
+    fields = {}
+    current = None
+    for line in control.splitlines():
+        if line[:1] in (" ", "\t") and current is not None:
+            fields[current] += "\n" + line.strip()
+        elif ":" in line:
+            current, value = line.split(":", 1)
+            fields[current.strip()] = value.strip()
+    for name in requested:
+        value = fields.get(name, "")
+        sys.stdout.write(value + "\n")
+    sys.exit(0)
+
+sys.stderr.write("fake dpkg-deb: unsupported arguments: " + " ".join(args) + "\n")
+sys.exit(2)
+'''
+
+READELF_STUB = r'''#!/usr/bin/env python3
+import json
+import sys
+from pathlib import Path
+
+args = sys.argv[1:]
+flag = next((arg for arg in args if arg in ("-h", "-d", "-l")), None)
+paths = [arg for arg in args if not arg.startswith("-")]
+if flag is None or not paths:
+    sys.stderr.write("fake readelf: bad arguments\n")
+    sys.exit(2)
+path = Path(paths[-1])
+blob = path.read_bytes()
+if not blob.startswith(b"\x7fELF"):
+    sys.stderr.write(f"readelf: Error: Not an ELF file: {path}\n")
+    sys.exit(1)
+meta = json.loads(blob.split(b"\n", 1)[1].decode("utf-8"))
+if flag == "-h":
+    print("ELF Header:")
+    print("  Class:                             " + meta.get("class", "ELF64"))
+    print("  Machine:                           " + meta.get("machine", "AArch64"))
+elif flag == "-d":
+    print("Dynamic section at offset 0x0 contains 0x10 entries:")
+    for library in meta.get("needed", []):
+        print(f" 0x0000000000000001 (NEEDED)             Shared library: [{library}]")
+elif flag == "-l":
+    print("Elf file type is DYN (Position-Independent Executable file)")
+    print("Program Headers:")
+    interpreter = meta.get("interpreter")
+    if interpreter:
+        print(f"      [Requesting program interpreter: {interpreter}]")
+sys.exit(0)
+'''
+
+NM_STUB = r'''#!/usr/bin/env python3
+import json
+import sys
+from pathlib import Path
+
+args = sys.argv[1:]
+paths = [arg for arg in args if not arg.startswith("-")]
+if not paths:
+    sys.stderr.write("fake nm: missing file\n")
+    sys.exit(2)
+path = Path(paths[-1])
+blob = path.read_bytes()
+if not blob.startswith(b"\x7fELF"):
+    sys.stderr.write(f"nm: file format not recognized: {path}\n")
+    sys.exit(1)
+meta = json.loads(blob.split(b"\n", 1)[1].decode("utf-8"))
+for symbol in meta.get("symbols", []):
+    print(f"0000000000000000 T {symbol}")
+sys.exit(0)
+'''
+
+
+def write_executable(path, contents):
+    path.write_text(contents)
+    path.chmod(0o755)
+
+
+def write_fixture_elf(path, meta, executable=False):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(b"\x7fELF\n" + json.dumps(meta).encode("utf-8"))
+    path.chmod(0o755 if executable else 0o644)
+
+
+def read_fixture_elf(path):
+    blob = path.read_bytes()
+    assert blob.startswith(b"\x7fELF"), path
+    return json.loads(blob.split(b"\n", 1)[1].decode("utf-8"))
+
+
+def write_fixture_elf_meta(path, meta):
+    mode = path.stat().st_mode & 0o777
+    path.write_bytes(b"\x7fELF\n" + json.dumps(meta).encode("utf-8"))
+    path.chmod(mode)
+
+
+def bionic_binary_meta():
+    return {
+        "class": "ELF64",
+        "machine": "AArch64",
+        "needed": ["libc.so", "libm.so", "libdl.so", "libandroid.so"],
+        "interpreter": "/system/bin/linker64",
+        "symbols": [],
+    }
+
+
+def bionic_library_meta(symbols=()):
+    return {
+        "class": "ELF64",
+        "machine": "AArch64",
+        "needed": [
+            "libc.so",
+            "libm.so",
+            "libdl.so",
+            "libEGL.so.1",
+            "libGLESv2.so.2",
+            "libvulkan.so.1",
+        ],
+        "symbols": list(symbols),
+    }
+
+
+class PackageVerifierTest(unittest.TestCase):
+    def setUp(self):
+        self._tempdirs = []
+
+    def tearDown(self):
+        for path in reversed(self._tempdirs):
+            shutil.rmtree(path, ignore_errors=True)
+
+    def tempdir(self):
+        path = Path(tempfile.mkdtemp())
+        self._tempdirs.append(path)
+        return path
+
+    def make_stubs(self):
+        stubs = self.tempdir() / "stubs"
+        stubs.mkdir()
+        write_executable(stubs / "dpkg-deb", DPKG_DEB_STUB)
+        write_executable(stubs / "readelf", READELF_STUB)
+        write_executable(stubs / "nm", NM_STUB)
+        return stubs
+
+    def make_payload_root(self):
+        root = self.tempdir() / "payload"
+        prefix = root / PREFIX
+        (prefix / "bin").mkdir(parents=True)
+        write_executable(
+            prefix / "bin" / "denial-session",
+            "#!/usr/bin/env bash\n"
+            "set -euo pipefail\n"
+            "exit 0\n",
+        )
+        (prefix / "bin" / "denialctl").symlink_to("../opt/denial/bin/denialctl")
+        (prefix / "bin" / "denial-settings").symlink_to(
+            "../opt/denial/bin/denial-settings"
+        )
+
+        bin_dir = prefix / "opt" / "denial" / "bin"
+        for name in ("deniald", "denialctl", "denial-settings"):
+            write_fixture_elf(
+                bin_dir / name, bionic_binary_meta(), executable=True
+            )
+
+        bundle = prefix / "opt" / "denial" / "bundle"
+        write_fixture_elf(
+            bundle / "lib" / "libflutter_engine.so",
+            bionic_library_meta(ENGINE_SYMBOLS),
+        )
+        write_fixture_elf(
+            bundle / "lib" / "libapp.so",
+            bionic_library_meta(["flutter_app_entry"]),
+        )
+        (bundle / "data" / "flutter_assets").mkdir(parents=True)
+        (bundle / "data" / "icudtl.dat").write_bytes(b"fake icu")
+        (bundle / "data" / "flutter_assets" / "AssetManifest.bin").write_bytes(
+            b"assets"
+        )
+
+        etc = prefix / "opt" / "denial" / "etc"
+        etc.mkdir(parents=True)
+        (etc / "session.conf").write_text(": \"${DENIAL_NO_VULKAN:=1}\"\n")
+        (etc / "outputs.conf").write_text("# outputs\n")
+
+        share = prefix / "share"
+        for relative in ASSETS:
+            path = share / relative
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(f"{relative}\n")
+        return root
+
+    def make_deb(self, root=None, control=DEFAULT_CONTROL, name="fixture.deb"):
+        if root is None:
+            root = self.make_payload_root()
+        directory = self.tempdir()
+        deb = directory / name
+        deb.write_text(
+            json.dumps({"root": str(root), "control": control}),
+            encoding="utf-8",
+        )
+        return deb, root
+
+    def run_verifier(self, deb, stubs, extra_args=None):
+        env = dict(os.environ)
+        env["PATH"] = f"{stubs}{os.pathsep}{os.environ['PATH']}"
+        args = [str(VERIFIER), "--deb", str(deb)]
+        if extra_args:
+            args.extend(extra_args)
+        return subprocess.run(
+            args,
+            env=env,
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+
+    def test_accepts_complete_bionic_aarch64_package(self):
+        stubs = self.make_stubs()
+        deb, _ = self.make_deb()
+        result = self.run_verifier(deb, stubs)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stderr, "")
+
+    def test_rejects_missing_libapp_so(self):
+        stubs = self.make_stubs()
+        deb, root = self.make_deb()
+        (root / PREFIX / "opt" / "denial" / "bundle" / "lib" / "libapp.so").unlink()
+        result = self.run_verifier(deb, stubs)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("libapp.so", result.stderr)
+
+    def test_rejects_missing_denial_session(self):
+        stubs = self.make_stubs()
+        deb, root = self.make_deb()
+        (root / PREFIX / "bin" / "denial-session").unlink()
+        result = self.run_verifier(deb, stubs)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("denial-session", result.stderr)
+
+    def test_rejects_non_aarch64_elf(self):
+        stubs = self.make_stubs()
+        for relative in (
+            Path("opt/denial/bin/deniald"),
+            Path("opt/denial/bin/denial-settings"),
+            Path("opt/denial/bundle/lib/libapp.so"),
+            Path("opt/denial/bundle/lib/libflutter_engine.so"),
+        ):
+            with self.subTest(relative=str(relative)):
+                deb, root = self.make_deb()
+                target = root / PREFIX / relative
+                meta = read_fixture_elf(target)
+                meta["machine"] = "Advanced Micro Devices X86-64"
+                write_fixture_elf_meta(target, meta)
+                result = self.run_verifier(deb, stubs)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("AArch64", result.stderr)
+
+    def test_rejects_glibc_dependency(self):
+        stubs = self.make_stubs()
+        for relative in (
+            Path("opt/denial/bin/deniald"),
+            Path("opt/denial/bin/denial-settings"),
+            Path("opt/denial/bundle/lib/libapp.so"),
+            Path("opt/denial/bundle/lib/libflutter_engine.so"),
+        ):
+            with self.subTest(relative=str(relative)):
+                deb, root = self.make_deb()
+                target = root / PREFIX / relative
+                meta = read_fixture_elf(target)
+                meta["needed"].append("libc.so.6")
+                write_fixture_elf_meta(target, meta)
+                result = self.run_verifier(deb, stubs)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("libc.so.6", result.stderr)
+
+    def test_rejects_glibc_interpreter(self):
+        stubs = self.make_stubs()
+        deb, root = self.make_deb()
+        target = root / PREFIX / "opt" / "denial" / "bin" / "denial-settings"
+        meta = read_fixture_elf(target)
+        meta["interpreter"] = "/lib/ld-linux-aarch64.so.1"
+        write_fixture_elf_meta(target, meta)
+        result = self.run_verifier(deb, stubs)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("/system/bin/linker64", result.stderr)
+
+    def test_rejects_missing_denial_exports(self):
+        stubs = self.make_stubs()
+        for missing in ENGINE_SYMBOLS:
+            with self.subTest(symbol=missing):
+                deb, root = self.make_deb()
+                target = (
+                    root
+                    / PREFIX
+                    / "opt"
+                    / "denial"
+                    / "bundle"
+                    / "lib"
+                    / "libflutter_engine.so"
+                )
+                meta = read_fixture_elf(target)
+                meta["symbols"] = [s for s in meta["symbols"] if s != missing]
+                write_fixture_elf_meta(target, meta)
+                result = self.run_verifier(deb, stubs)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(missing, result.stderr)
+
+    def test_rejects_wrong_depends(self):
+        stubs = self.make_stubs()
+        cases = {
+            "missing chameleon": DEFAULT_DEPENDS.replace(
+                "chameleon (>= 0.2.0), ", ""
+            ),
+            "old chameleon": DEFAULT_DEPENDS.replace(
+                "chameleon (>= 0.2.0)", "chameleon (>= 0.1.0)"
+            ),
+            "unversioned chameleon": DEFAULT_DEPENDS.replace(
+                "chameleon (>= 0.2.0)", "chameleon"
+            ),
+            "missing libc++": DEFAULT_DEPENDS.replace(", libc++", ""),
+            "missing libwayland": DEFAULT_DEPENDS.replace(", libwayland", ""),
+        }
+        for label, depends in cases.items():
+            with self.subTest(case=label):
+                control = DEFAULT_CONTROL.replace(
+                    f"Depends: {DEFAULT_DEPENDS}", f"Depends: {depends}"
+                )
+                deb, _ = self.make_deb(control=control)
+                result = self.run_verifier(deb, stubs)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("Depends", result.stderr)
+
+    def test_rejects_wrong_package_name_and_architecture(self):
+        stubs = self.make_stubs()
+        for label, old, new in (
+            ("package", "Package: denial", "Package: other"),
+            ("architecture", "Architecture: aarch64", "Architecture: arm64"),
+        ):
+            with self.subTest(case=label):
+                control = DEFAULT_CONTROL.replace(old, new)
+                deb, _ = self.make_deb(control=control)
+                result = self.run_verifier(deb, stubs)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(label, result.stderr.lower())
+
+    def test_rejects_wrong_launcher_symlink(self):
+        stubs = self.make_stubs()
+        deb, root = self.make_deb()
+        link = root / PREFIX / "bin" / "denialctl"
+        link.unlink()
+        link.symlink_to("../bin/denialctl")
+        result = self.run_verifier(deb, stubs)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("denialctl", result.stderr)
+
+    def test_rejects_missing_bundle_assets_and_settings_assets(self):
+        stubs = self.make_stubs()
+        cases = {
+            "missing icudtl": Path("opt/denial/bundle/data/icudtl.dat"),
+            "missing session.conf": Path("opt/denial/etc/session.conf"),
+            "missing outputs.conf": Path("opt/denial/etc/outputs.conf"),
+            "missing desktop": Path("share/applications/org.denialwm.Settings.desktop"),
+            "missing welcome": Path("share/applications/org.denialwm.Welcome.desktop"),
+            "missing icon": Path(
+                "share/icons/hicolor/512x512/apps/org.denialwm.Settings.png"
+            ),
+            "missing license": Path("share/licenses/denial/settings/LICENSE.md"),
+            "missing source lock": Path("share/denial/settings/SOURCE_LOCK.json"),
+        }
+        for label, relative in cases.items():
+            with self.subTest(case=label):
+                deb, root = self.make_deb()
+                (root / PREFIX / relative).unlink()
+                result = self.run_verifier(deb, stubs)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(relative.name, result.stderr)
+
+    def test_rejects_empty_flutter_assets(self):
+        stubs = self.make_stubs()
+        deb, root = self.make_deb()
+        assets = root / PREFIX / "opt" / "denial" / "bundle" / "data" / "flutter_assets"
+        for entry in assets.iterdir():
+            entry.unlink()
+        result = self.run_verifier(deb, stubs)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("flutter_assets", result.stderr)
+
+    def test_rejects_unexpected_non_aarch64_shared_library(self):
+        stubs = self.make_stubs()
+        deb, root = self.make_deb()
+        extra = root / PREFIX / "opt" / "denial" / "bundle" / "lib" / "extra.so"
+        meta = bionic_library_meta()
+        meta["machine"] = "Advanced Micro Devices X86-64"
+        write_fixture_elf(extra, meta)
+        result = self.run_verifier(deb, stubs)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("AArch64", result.stderr)
+
+    def test_denial_termux_verify_delegates_to_package_verifier(self):
+        stubs = self.make_stubs()
+        deb, _ = self.make_deb()
+        env = dict(os.environ)
+        env["PATH"] = f"{stubs}{os.pathsep}{os.environ['PATH']}"
+        result = subprocess.run(
+            [str(TOOL), "verify", "--deb", str(deb)],
+            env=env,
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

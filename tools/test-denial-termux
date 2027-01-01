@@ -55,8 +55,16 @@ class DenialTermuxTest(unittest.TestCase):
         shutil.copy(ROOT / "packaging" / "termux" / "sysroot.toml", pkg / "sysroot.toml")
         (pkg / "patches" / "flutter" / "termux-engine.patch").write_text(patch)
         (pkg / "patches" / "settings" / ".gitkeep").write_text("")
-        (root / "tools").mkdir()
+        (root / "tools" / "lib").mkdir(parents=True)
         shutil.copy(TOOL, root / "tools" / "denial-termux")
+        shutil.copy(
+            ROOT / "tools" / "lib" / "denial_termux_elf.py",
+            root / "tools" / "lib" / "denial_termux_elf.py",
+        )
+        shutil.copy(
+            ROOT / "tools" / "verify-denial-termux-package",
+            root / "tools" / "verify-denial-termux-package",
+        )
         (root / "settings").mkdir()
         if settings_lock is None:
             settings_lock = (ROOT / "settings" / "SOURCE_LOCK.json").read_text()
@@ -1446,6 +1454,273 @@ class DenialTermuxTest(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0, result.stdout)
         self.assertIn("denial-apps-0002-main.patch", result.stderr)
         self.assertFalse(out.exists())
+
+    def make_package_root(self):
+        root = self.make_root()
+        for relative in (
+            "packaging/termux/denial-session",
+            "packaging/termux/session.conf",
+            "packaging/termux/deb/control.in",
+            "packaging/arch/outputs.conf",
+        ):
+            source = ROOT / relative
+            destination = root / relative
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(source, destination)
+        return root
+
+    def make_fake_package_dpkg_deb(self):
+        tools = self.tempdir()
+        bin_dir = tools / "bin"
+        bin_dir.mkdir()
+        capture = tools / "capture"
+        log = tools / "dpkg-deb.log"
+        script = bin_dir / "dpkg-deb"
+        script.write_text(
+            "#!/usr/bin/env bash\n"
+            "set -euo pipefail\n"
+            f'printf "%s\\n" "$*" >> {shlex.quote(str(log))}\n'
+            "nonopts=()\n"
+            'for arg in "$@"; do\n'
+            '  case "$arg" in\n'
+            "    --build|--root-owner-group) ;;\n"
+            '    *) nonopts+=("$arg") ;;\n'
+            "  esac\n"
+            "done\n"
+            'if (( ${#nonopts[@]} < 2 )); then\n'
+            '  echo "fake dpkg-deb: missing paths" >&2\n'
+            "  exit 2\n"
+            "fi\n"
+            'staging="${nonopts[0]}"\n'
+            'output="${nonopts[1]}"\n'
+            f'rm -rf -- {shlex.quote(str(capture))}\n'
+            f'cp -a -- "$staging" {shlex.quote(str(capture))}\n'
+            'mkdir -p -- "$(dirname -- "$output")"\n'
+            'printf "fake deb\\n" > "$output"\n'
+        )
+        script.chmod(0o755)
+        return bin_dir, capture, log
+
+    @unittest.skipUnless(shutil.which("clang"), "clang is required")
+    def make_package_inputs(self):
+        root = self.make_package_root()
+        engine = self.make_engine_tree(self.DENIAL_EXPORTS)
+        target = engine / "engine-view" / "out" / "denial_linux_arm64_release"
+        (target / "icudtl.dat").write_bytes(b"pinned icu")
+        bundle = self.tempdir() / "bundle"
+        (bundle / "lib").mkdir(parents=True)
+        (bundle / "data" / "flutter_assets").mkdir(parents=True)
+        self.build_engine_so(bundle / "lib" / "libapp.so", ["flutter_app_entry"])
+        shutil.copy2(
+            target / "libflutter_engine.so",
+            bundle / "lib" / "libflutter_engine.so",
+        )
+        (bundle / "data" / "icudtl.dat").write_bytes(b"pinned icu")
+        (bundle / "data" / "flutter_assets" / "AssetManifest.bin").write_bytes(
+            b"assets"
+        )
+        fixture_dir = self.tempdir()
+        rust_binary = fixture_dir / "rust-elf.so"
+        self.build_engine_so(rust_binary, ["denial_entry"])
+        rust = self.tempdir() / "rust"
+        rust.mkdir()
+        for name in ("deniald", "denialctl"):
+            shutil.copy2(rust_binary, rust / name)
+            (rust / name).chmod(0o755)
+        settings = self.make_settings_dir()
+        return root, engine, bundle, rust, settings
+
+    @unittest.skipUnless(shutil.which("clang"), "clang is required")
+    def test_package_stages_layout_and_builds_deb(self):
+        root, engine, bundle, rust, settings = self.make_package_inputs()
+        bin_dir, capture, log = self.make_fake_package_dpkg_deb()
+        out = self.tempdir() / "deb"
+        version = "0.0.0+termux.12345.2"
+        result = run_tool(
+            "package",
+            "--engine",
+            str(engine),
+            "--bundle",
+            str(bundle),
+            "--rust",
+            str(rust),
+            "--settings",
+            str(settings),
+            "--out",
+            str(out),
+            "--version",
+            version,
+            root=root,
+            env_extra={"PATH": f"{bin_dir}:{os.environ['PATH']}"},
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stderr, "")
+        deb = out / f"denial_{version}_aarch64.deb"
+        self.assertTrue(deb.is_file(), deb)
+        self.assertEqual(result.stdout.strip(), str(deb))
+
+        log_lines = log.read_text().splitlines()
+        self.assertEqual(len(log_lines), 1, log_lines)
+        invocation = log_lines[0]
+        self.assertTrue(
+            invocation.startswith("--build --root-owner-group "), invocation
+        )
+        self.assertIn(str(deb), invocation)
+        self.assertEqual(capture.stat().st_mode & 0o777, 0o755)
+
+        control = (capture / "DEBIAN" / "control").read_text()
+        for line in (
+            "Package: denial\n",
+            f"Version: {version}\n",
+            "Architecture: aarch64\n",
+            "Maintainer: GeneralKaos666 <xkiller1177@gmail.com>\n",
+            "Section: x11\n",
+            "Priority: optional\n",
+            "Depends: chameleon (>= 0.2.0), libandroid-stub, libglvnd, "
+            "vulkan-loader-generic, libdrm, libinput, libseat, libudev-zero, "
+            "libwayland, libxkbcommon, fontconfig, dbus, libc++\n",
+        ):
+            self.assertIn(line, control)
+        self.assertNotIn("@VERSION@", control)
+
+        prefix = capture / "data" / "data" / "com.termux" / "files" / "usr"
+        session = prefix / "bin" / "denial-session"
+        self.assertTrue(session.is_file())
+        self.assertTrue(os.access(session, os.X_OK))
+        self.assertEqual(
+            session.read_bytes(),
+            (root / "packaging" / "termux" / "denial-session").read_bytes(),
+        )
+        self.assertEqual(
+            os.readlink(prefix / "bin" / "denialctl"),
+            "../opt/denial/bin/denialctl",
+        )
+        self.assertEqual(
+            os.readlink(prefix / "bin" / "denial-settings"),
+            "../opt/denial/bin/denial-settings",
+        )
+        for name, source in (
+            ("deniald", rust / "deniald"),
+            ("denialctl", rust / "denialctl"),
+            ("denial-settings", settings / "denial-settings"),
+        ):
+            path = prefix / "opt" / "denial" / "bin" / name
+            self.assertTrue(path.is_file(), path)
+            self.assertTrue(os.access(path, os.X_OK), path)
+            self.assertEqual(path.read_bytes(), source.read_bytes())
+        for relative, source in (
+            ("lib/libflutter_engine.so", bundle / "lib" / "libflutter_engine.so"),
+            ("lib/libapp.so", bundle / "lib" / "libapp.so"),
+            ("data/icudtl.dat", bundle / "data" / "icudtl.dat"),
+            (
+                "data/flutter_assets/AssetManifest.bin",
+                bundle / "data" / "flutter_assets" / "AssetManifest.bin",
+            ),
+        ):
+            self.assertEqual(
+                (prefix / "opt" / "denial" / "bundle" / relative).read_bytes(),
+                source.read_bytes(),
+            )
+        self.assertEqual(
+            (prefix / "opt" / "denial" / "etc" / "session.conf").read_bytes(),
+            (root / "packaging" / "termux" / "session.conf").read_bytes(),
+        )
+        self.assertEqual(
+            (prefix / "opt" / "denial" / "etc" / "outputs.conf").read_bytes(),
+            (root / "packaging" / "arch" / "outputs.conf").read_bytes(),
+        )
+        for relative in self.SETTINGS_REQUIRED_ASSETS:
+            self.assertTrue((prefix / "share" / relative).is_file(), relative)
+
+    @unittest.skipUnless(shutil.which("clang"), "clang is required")
+    def test_package_rejects_invalid_version_before_building(self):
+        root, engine, bundle, rust, settings = self.make_package_inputs()
+        bin_dir, capture, log = self.make_fake_package_dpkg_deb()
+        out = self.tempdir() / "deb"
+        result = run_tool(
+            "package",
+            "--engine",
+            str(engine),
+            "--bundle",
+            str(bundle),
+            "--rust",
+            str(rust),
+            "--settings",
+            str(settings),
+            "--out",
+            str(out),
+            "--version",
+            "bad/version",
+            root=root,
+            env_extra={"PATH": f"{bin_dir}:{os.environ['PATH']}"},
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("version", result.stderr.lower())
+        self.assertFalse(out.exists())
+        self.assertFalse(log.exists())
+
+    @unittest.skipUnless(shutil.which("clang"), "clang is required")
+    def test_package_rejects_glibc_linked_rust_binary(self):
+        root, engine, bundle, rust, settings = self.make_package_inputs()
+        self.build_glibc_so(rust / "denialctl")
+        bin_dir, capture, log = self.make_fake_package_dpkg_deb()
+        out = self.tempdir() / "deb"
+        result = run_tool(
+            "package",
+            "--engine",
+            str(engine),
+            "--bundle",
+            str(bundle),
+            "--rust",
+            str(rust),
+            "--settings",
+            str(settings),
+            "--out",
+            str(out),
+            "--version",
+            "0.0.0+termux.1.1",
+            root=root,
+            env_extra={"PATH": f"{bin_dir}:{os.environ['PATH']}"},
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("libc.so.6", result.stderr)
+        self.assertFalse(out.exists())
+
+    @unittest.skipUnless(shutil.which("clang"), "clang is required")
+    def test_package_rejects_mismatched_bundle_engine(self):
+        root, engine, bundle, rust, settings = self.make_package_inputs()
+        self.build_engine_so(
+            bundle / "lib" / "libflutter_engine.so",
+            [*self.DENIAL_EXPORTS, "different_engine"],
+        )
+        bin_dir, capture, log = self.make_fake_package_dpkg_deb()
+        out = self.tempdir() / "deb"
+        result = run_tool(
+            "package",
+            "--engine",
+            str(engine),
+            "--bundle",
+            str(bundle),
+            "--rust",
+            str(rust),
+            "--settings",
+            str(settings),
+            "--out",
+            str(out),
+            "--version",
+            "0.0.0+termux.1.1",
+            root=root,
+            env_extra={"PATH": f"{bin_dir}:{os.environ['PATH']}"},
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("libflutter_engine.so", result.stderr)
+        self.assertFalse(out.exists())
+
+    def test_package_requires_arguments(self):
+        root = self.make_package_root()
+        result = run_tool("package", "--engine", "/none", root=root)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("requires", result.stderr)
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

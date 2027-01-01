@@ -1,0 +1,294 @@
+#!/usr/bin/env python3
+"""Unpack and verify a Termux aarch64 bionic Denial .deb package."""
+
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent / "lib"))
+from denial_termux_elf import (  # noqa: E402
+    DENIAL_ENGINE_SYMBOLS,
+    VerifyError,
+    verify_elf,
+    verify_symbols,
+)
+
+PREFIX = Path("data/data/com.termux/files/usr")
+REQUIRED_PACKAGES = (
+    "libandroid-stub",
+    "libglvnd",
+    "vulkan-loader-generic",
+    "libdrm",
+    "libinput",
+    "libseat",
+    "libudev-zero",
+    "libwayland",
+    "libxkbcommon",
+    "fontconfig",
+    "dbus",
+    "libc++",
+)
+REQUIRED_FILES = (
+    "bin/denial-session",
+    "opt/denial/bin/deniald",
+    "opt/denial/bin/denialctl",
+    "opt/denial/bin/denial-settings",
+    "opt/denial/bundle/lib/libflutter_engine.so",
+    "opt/denial/bundle/lib/libapp.so",
+    "opt/denial/bundle/data/icudtl.dat",
+    "opt/denial/etc/session.conf",
+    "opt/denial/etc/outputs.conf",
+    "share/applications/org.denialwm.Settings.desktop",
+    "share/applications/org.denialwm.Welcome.desktop",
+    "share/icons/hicolor/512x512/apps/org.denialwm.Settings.png",
+    "share/icons/hicolor/512x512/apps/org.denialwm.Settings-dark.png",
+    "share/licenses/denial/settings/LICENSE.md",
+    "share/licenses/denial/settings/README.md",
+    "share/licenses/denial/settings/LICENSES/Apache-2.0.txt",
+    "share/licenses/denial/settings/LICENSES/GPL-3.0-only.txt",
+    "share/denial/settings/SOURCE_LOCK.json",
+)
+REQUIRED_EXECUTABLES = (
+    "bin/denial-session",
+    "opt/denial/bin/deniald",
+    "opt/denial/bin/denialctl",
+    "opt/denial/bin/denial-settings",
+)
+REQUIRED_SYMLINKS = {
+    "bin/denialctl": "../opt/denial/bin/denialctl",
+    "bin/denial-settings": "../opt/denial/bin/denial-settings",
+}
+REQUIRED_ELF_FILES = (
+    "opt/denial/bin/deniald",
+    "opt/denial/bin/denialctl",
+    "opt/denial/bin/denial-settings",
+    "opt/denial/bundle/lib/libflutter_engine.so",
+    "opt/denial/bundle/lib/libapp.so",
+)
+FLUTTER_ASSETS = "opt/denial/bundle/data/flutter_assets"
+
+
+class PackageError(Exception):
+    """A package verification failure."""
+
+
+def parse_arguments(argv):
+    deb = ""
+    index = 0
+    while index < len(argv):
+        argument = argv[index]
+        if argument == "--deb":
+            index += 1
+            if index >= len(argv):
+                raise PackageError("--deb requires FILE")
+            deb = argv[index]
+        elif argument.startswith("--deb="):
+            deb = argument[len("--deb="):]
+        elif argument in ("-h", "--help"):
+            print("Usage: verify-denial-termux-package --deb FILE")
+            raise SystemExit(0)
+        elif argument.startswith("-"):
+            raise PackageError(f"unknown option: {argument}")
+        elif not deb:
+            deb = argument
+        else:
+            raise PackageError(f"unexpected argument: {argument}")
+        index += 1
+    if not deb:
+        raise PackageError("usage: verify-denial-termux-package --deb FILE")
+    return deb
+
+
+def parse_control(text):
+    fields = {}
+    current = None
+    for line in text.splitlines():
+        if line[:1] in (" ", "\t") and current is not None:
+            fields[current] += "\n" + line.strip()
+        elif ":" in line:
+            key, value = line.split(":", 1)
+            current = key.strip().lower()
+            fields[current] = value.strip()
+        elif not line.strip():
+            current = None
+    return fields
+
+
+def version_tuple(version):
+    main = version.split(":", 1)[-1].split("-", 1)[0]
+    parts = []
+    for piece in main.split("."):
+        match = re.match(r"(\d+)", piece)
+        parts.append(int(match.group(1)) if match else 0)
+    while len(parts) < 3:
+        parts.append(0)
+    return tuple(parts[:3])
+
+
+def check_depends(value):
+    if not value:
+        raise PackageError("Depends field is missing from package metadata")
+    chameleon_ok = False
+    names = set()
+    for token in value.split(","):
+        for alternative in token.split("|"):
+            match = re.match(r"\s*([A-Za-z0-9][A-Za-z0-9+.-]*)", alternative)
+            if not match:
+                continue
+            name = match.group(1)
+            names.add(name)
+            if name != "chameleon":
+                continue
+            constraint = re.search(r"\(([^)]*)\)", alternative)
+            if not constraint:
+                continue
+            relation = re.match(r"\s*(>=|>|=|<=|<)\s*(\S+)\s*$", constraint.group(1))
+            if relation:
+                operator = relation.group(1)
+                required = version_tuple(relation.group(2))
+                if operator == ">=" and required >= (0, 2, 0):
+                    chameleon_ok = True
+                elif operator == ">" and required > (0, 2, 0):
+                    chameleon_ok = True
+    if not chameleon_ok:
+        raise PackageError(
+            "Depends must include chameleon (>= 0.2.0): " + value
+        )
+    for package in REQUIRED_PACKAGES:
+        if package not in names:
+            raise PackageError(f"Depends is missing required package: {package}")
+
+
+def check_metadata(fields):
+    package = fields.get("package")
+    if package != "denial":
+        raise PackageError(f"Package is {package!r}, expected 'denial'")
+    architecture = fields.get("architecture")
+    if architecture != "aarch64":
+        raise PackageError(
+            f"Architecture is {architecture!r}, expected 'aarch64'"
+        )
+    if not fields.get("version"):
+        raise PackageError("Version field is missing from package metadata")
+    check_depends(fields.get("depends", ""))
+
+
+def extract_package(deb, destination):
+    try:
+        result = subprocess.run(
+            ["dpkg-deb", "--extract", str(deb), str(destination)],
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+    except FileNotFoundError as error:
+        raise PackageError("missing required command: dpkg-deb") from error
+    if result.returncode != 0:
+        detail = result.stderr.strip() or f"exit {result.returncode}"
+        raise PackageError(f"cannot unpack package {deb}: {detail}")
+
+
+def check_paths(root):
+    prefix = root / PREFIX
+    for relative in REQUIRED_FILES:
+        path = prefix / relative
+        if not path.is_file():
+            raise PackageError(f"missing package file: {relative}")
+        if not os.access(path, os.R_OK):
+            raise PackageError(f"unreadable package file: {relative}")
+    for relative in REQUIRED_EXECUTABLES:
+        path = prefix / relative
+        if not (path.stat().st_mode & 0o111):
+            raise PackageError(f"package file is not executable: {relative}")
+    session = prefix / "bin" / "denial-session"
+    if not session.read_bytes().startswith(b"#!"):
+        raise PackageError("bin/denial-session is not an executable script")
+
+    for relative, target in REQUIRED_SYMLINKS.items():
+        path = prefix / relative
+        if not path.is_symlink():
+            raise PackageError(f"expected symlink: {relative}")
+        actual = os.readlink(path)
+        if actual != target:
+            raise PackageError(
+                f"symlink {relative} points to {actual}, expected {target}"
+            )
+
+    assets = prefix / FLUTTER_ASSETS
+    if not assets.is_dir():
+        raise PackageError(f"missing flutter_assets directory: {FLUTTER_ASSETS}")
+    if not any(assets.iterdir()):
+        raise PackageError(f"empty flutter_assets directory: {FLUTTER_ASSETS}")
+
+
+def check_elfs(root):
+    prefix = root / PREFIX
+    checked = set()
+    for relative in REQUIRED_ELF_FILES:
+        path = prefix / relative
+        verify_elf(path, relative)
+        checked.add(path)
+    verify_symbols(
+        prefix / "opt" / "denial" / "bundle" / "lib" / "libflutter_engine.so",
+        "packaged libflutter_engine.so",
+        DENIAL_ENGINE_SYMBOLS,
+    )
+    for path in sorted(root.rglob("*")):
+        if path in checked or path.is_symlink() or not path.is_file():
+            continue
+        try:
+            with path.open("rb") as handle:
+                magic = handle.read(4)
+        except OSError:
+            continue
+        if magic == b"\x7fELF":
+            verify_elf(path, str(path.relative_to(root)))
+
+
+def verify_package(deb):
+    deb = Path(deb)
+    if not deb.is_file():
+        raise PackageError(f"package is missing: {deb}")
+    try:
+        field_result = subprocess.run(
+            ["dpkg-deb", "--field", str(deb)],
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+    except FileNotFoundError as error:
+        raise PackageError("missing required command: dpkg-deb") from error
+    if field_result.returncode != 0:
+        detail = field_result.stderr.strip() or f"exit {field_result.returncode}"
+        raise PackageError(f"cannot read package metadata: {detail}")
+    check_metadata(parse_control(field_result.stdout))
+
+    temporary = Path(tempfile.mkdtemp(prefix="denial-termux-package-"))
+    try:
+        extract_package(deb, temporary)
+        check_paths(temporary)
+        check_elfs(temporary)
+    finally:
+        shutil.rmtree(temporary, ignore_errors=True)
+    print(f"Verified Termux package: {deb}")
+
+
+def main(argv):
+    try:
+        deb = parse_arguments(argv)
+        verify_package(deb)
+    except PackageError as error:
+        sys.stderr.write(f"denial-termux-package: {error}\n")
+        return 1
+    except VerifyError as error:
+        sys.stderr.write(f"denial-termux-package: {error}\n")
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
