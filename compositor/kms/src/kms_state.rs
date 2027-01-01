@@ -2376,13 +2376,16 @@ fn compatible_modifiers(
         && plane_formats
             .iter()
             .all(|formats| formats.contains(&implicit))
-        && (render_formats.contains(&implicit) || render_formats.contains(&linear))
     {
         // GBM may satisfy this through an explicit LINEAR allocation or its
-        // legacy implicit allocation path. Both are safe when every plane
-        // accepts the implicit format and the renderer advertises either the
-        // implicit format or explicit LINEAR, unlike guessing a vendor modifier.
-        modifiers.push(Modifier::Linear);
+        // legacy implicit allocation path. When the renderer advertises only
+        // the implicit format, ask for an implicit allocation so the buffer's
+        // reported layout stays in the renderer's format set.
+        if render_formats.contains(&implicit) {
+            modifiers.push(Modifier::Invalid);
+        } else if render_formats.contains(&linear) {
+            modifiers.push(Modifier::Linear);
+        }
     }
 
     modifiers
@@ -2404,8 +2407,14 @@ fn allocate_scanout_pool(
         .copied()
         .filter(|modifier| *modifier != Modifier::Linear && *modifier != Modifier::Invalid)
         .collect::<Vec<_>>();
-    let linear_supported = modifiers.contains(&Modifier::Linear);
-    if optimized.is_empty() && !linear_supported {
+    let fallback = if modifiers.contains(&Modifier::Linear) {
+        Some(Modifier::Linear)
+    } else if modifiers.contains(&Modifier::Invalid) {
+        Some(Modifier::Invalid)
+    } else {
+        None
+    };
+    if optimized.is_empty() && fallback.is_none() {
         return Err("scanout allocation received no usable DRM modifier".into());
     }
 
@@ -2431,26 +2440,27 @@ fn allocate_scanout_pool(
         Ok::<_, Box<dyn Error>>(buffers)
     };
     let buffers = if optimized.is_empty() {
-        allocate(allocator, &[Modifier::Linear])?
+        allocate(allocator, &[fallback.expect("checked above")])?
     } else {
         match allocate(allocator, &optimized) {
             Ok(buffers) => buffers,
-            Err(optimized_error) if linear_supported => {
+            Err(optimized_error) => {
+                let Some(fallback) = fallback else {
+                    return Err(format!(
+                            "could not allocate the scanout pool with any compatible optimized modifier: {optimized_error}"
+                        )
+                        .into());
+                };
                 warn!(
                     %optimized_error,
-                    "could not allocate a tiled/compressed scanout pool; falling back to LINEAR"
+                    ?fallback,
+                    "could not allocate a tiled/compressed scanout pool; falling back"
                 );
-                allocate(allocator, &[Modifier::Linear]).map_err(|linear_error| {
+                allocate(allocator, &[fallback]).map_err(|fallback_error| {
                         format!(
-                            "optimized scanout allocation failed ({optimized_error}); LINEAR fallback failed ({linear_error})"
+                            "optimized scanout allocation failed ({optimized_error}); {fallback:?} fallback failed ({fallback_error})"
                         )
                     })?
-            }
-            Err(error) => {
-                return Err(format!(
-                        "could not allocate the scanout pool with any compatible optimized modifier: {error}"
-                    )
-                    .into());
             }
         }
     };

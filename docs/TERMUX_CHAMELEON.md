@@ -104,8 +104,14 @@ chameleon denial-session
 ```
 
 `denial-session` defaults the first milestone to the GLES path with
-`DENIAL_NO_VULKAN=1`, passes `--no-xwayland --no-polkit-agent` to `deniald`,
-and selects the DRM devices from Chameleon's shifted node numbers:
+`DENIAL_NO_VULKAN=1`, uses libseat's `noop` backend because Termux has no
+logind or seatd, passes `--no-xwayland --no-polkit-agent` to `deniald`,
+and selects the DRM devices from Chameleon's shifted node numbers. It also
+removes `$PREFIX/lib` from the session's `LD_LIBRARY_PATH` so Chameleon's
+runtime does not pick Termux's Mesa EGL/GLES libraries over Android's system
+ones, and drops inherited `VK_DRIVER_FILES`, `VK_ICD_FILENAMES` and
+`VK_LOADER_DRIVERS_SELECT` overrides so Chameleon's Vulkan ICD is used. The
+packaged Denial binaries carry `$PREFIX/lib` in their RUNPATH.
 
 - `/dev/dri/card${CHAMELEON_DRM_CARD}` (reference value `card2`);
 - `/dev/dri/renderD${CHAMELEON_DRM_RENDER}` (reference value `renderD130`).

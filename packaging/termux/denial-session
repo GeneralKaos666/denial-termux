@@ -12,11 +12,51 @@ launcher_bin="$(dirname -- "$launcher_path")"
 package_prefix="$(dirname -- "$launcher_bin")"
 readonly launcher_path launcher_bin package_prefix
 
+# Termux ships its own libEGL/libGLESv2 and friends in $PREFIX/lib. When it is
+# on LD_LIBRARY_PATH, Chameleon's runtime lookups can pick those instead of
+# Android's system libraries. Denial binaries carry the Termux library
+# RUNPATH, so keep $PREFIX/lib out of the session's LD_LIBRARY_PATH.
+sanitize_library_path() {
+  local input="${LD_LIBRARY_PATH:-}"
+  local prefix_lib="$package_prefix/lib"
+  local prefix_lib64="$package_prefix/lib64"
+  local entry rest
+  local -a kept=()
+
+  rest="$input"
+  while [[ -n "$rest" ]]; do
+    entry="${rest%%:*}"
+    if [[ "$rest" == *:* ]]; then
+      rest="${rest#*:}"
+    else
+      rest=''
+    fi
+    [[ -n "$entry" ]] || continue
+    entry="${entry%/}"
+    if [[ "$entry" == "$prefix_lib" || "$entry" == "$prefix_lib64" ]]; then
+      continue
+    fi
+    kept+=("$entry")
+  done
+
+  if (( ${#kept[@]} == 0 )); then
+    unset LD_LIBRARY_PATH
+  else
+    local IFS=':'
+    export LD_LIBRARY_PATH="${kept[*]}"
+  fi
+}
+
+sanitize_library_path
+
 # Chameleon sets up the device layer preloads and shims for the session. Run
 # under it so deniald sees the standard interfaces Chameleon exposes.
 if [[ -z "${CHAMELEON_INIT:-}" ]]; then
   command -v chameleon >/dev/null 2>&1 \
     || die 'chameleon is required to start a Denial session'
+  # Let Chameleon choose its own Vulkan ICD and loader filter; inherited
+  # overrides such as an mfac-mesa profile hide Chameleon's driver.
+  unset VK_DRIVER_FILES VK_ICD_FILENAMES VK_LOADER_DRIVERS_SELECT
   exec chameleon "$launcher_path" --inside-chameleon "$@"
 fi
 
@@ -284,7 +324,9 @@ if [[ "$check_mode" == 1 ]]; then
 fi
 
 # Termux has no Xwayland, systemd user manager, logind or Polkit stack, and
-# the first milestone never uses them.
+# the first milestone never uses them. Chameleon serves the card and input
+# devices directly, so libseat uses its noop backend.
+export LIBSEAT_BACKEND="${LIBSEAT_BACKEND:-noop}"
 denial_args=(
   --device "$drm_device"
 )
@@ -302,6 +344,8 @@ if (( ${#denial_forwarded[@]} > 0 )); then
   denial_args+=("${denial_forwarded[@]}")
 fi
 
+sanitize_library_path
+unset VK_DRIVER_FILES VK_ICD_FILENAMES VK_LOADER_DRIVERS_SELECT
 unset DISPLAY WAYLAND_DISPLAY HYPRLAND_INSTANCE_SIGNATURE SWAYSOCK I3SOCK
 unset NO_COLOR WLR_DRM_DEVICES AQ_DRM_DEVICES
 export RUST_BACKTRACE="${RUST_BACKTRACE:-1}"

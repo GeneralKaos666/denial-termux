@@ -939,6 +939,10 @@ class DenialTermuxTest(unittest.TestCase):
             f"{sysroot}/usr/lib/pkgconfig:{sysroot}/usr/share/pkgconfig",
         )
         self.assertIn(f"-L{sysroot}/usr/lib", env["CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS"])
+        self.assertIn(
+            "-Wl,-rpath,/data/data/com.termux/files/usr/lib",
+            env["CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS"],
+        )
 
         rustup_invocations = rustup_log.read_text().splitlines()
         self.assertIn("target list --installed", rustup_invocations)
@@ -1225,6 +1229,9 @@ class DenialTermuxTest(unittest.TestCase):
                 "README.md": "apps readme\n",
                 "LICENSES/Apache-2.0.txt": "apache\n",
                 "LICENSES/GPL-3.0-only.txt": "gpl\n",
+                "apps/settings/Cargo.lock": (
+                    '[[package]]\nname = "wgpu-hal"\nversion = "31.0.1"\n'
+                ),
                 "apps/settings/src/main.rs": 'fn main() { println!("base"); }\n',
                 "apps/settings/org.denialwm.Settings.png": b"png\n",
                 "apps/settings/org.denialwm.Settings-dark.png": b"dark png\n",
@@ -1314,6 +1321,26 @@ class DenialTermuxTest(unittest.TestCase):
         )
 
         sources = self.tempdir() / "sources"
+        cargo_home = sources.parent / "cargo-home"
+        wgpu_instance = (
+            cargo_home
+            / "registry"
+            / "src"
+            / "index.crates.io-test"
+            / "wgpu-hal-31.0.1"
+            / "src"
+            / "vulkan"
+            / "instance.rs"
+        )
+        wgpu_instance.parent.mkdir(parents=True, exist_ok=True)
+        wgpu_instance.write_text(
+            "        if cfg!(all(\n"
+            "            unix,\n"
+            '            not(target_os = "android"),\n'
+            '            not(target_os = "macos"),\n'
+            "            not(target_env = \"ohos\")\n"
+            "        )) {\n"
+        )
         ndk, _ = self.make_fake_ndk()
         sysroot = self.make_fake_sysroot()
         bin_dir, cargo_log, rustup_log = self.make_fake_settings_cargo(binary)
@@ -1324,6 +1351,7 @@ class DenialTermuxTest(unittest.TestCase):
             "DENIAL_TERMUX_SYSROOT": str(sysroot),
             "DENIAL_TERMUX_NDK": str(ndk),
             "CARGO_TARGET_DIR": str(target_dir),
+            "CARGO_HOME": str(cargo_home),
         }
         result = run_tool(
             "settings",
@@ -1401,7 +1429,17 @@ class DenialTermuxTest(unittest.TestCase):
         self.assertEqual(verified.returncode, 0, verified.stderr)
 
         lines = cargo_log.read_text().splitlines()
-        args = next(line[len("ARGS "):] for line in lines if line.startswith("ARGS "))
+        args_lines = [
+            line[len("ARGS "):] for line in lines if line.startswith("ARGS ")
+        ]
+        self.assertTrue(
+            any(
+                line.startswith("fetch ") or " fetch " in f" {line}"
+                for line in args_lines
+            ),
+            args_lines,
+        )
+        args = next(line for line in args_lines if " build " in f" {line} ")
         for flag in (
             "build",
             "--release",
@@ -1410,6 +1448,13 @@ class DenialTermuxTest(unittest.TestCase):
             "--target aarch64-linux-android",
         ):
             self.assertIn(flag, args)
+        patched_instance = (sources.parent / "cargo-home").glob(
+            "registry/src/*/wgpu-hal-31.0.1/src/vulkan/instance.rs"
+        )
+        patched_instance = next(patched_instance)
+        patched_text = patched_instance.read_text()
+        self.assertNotIn('not(target_os = "android"),', patched_text)
+        self.assertIn('not(target_os = "macos"),', patched_text)
         self.assertNotIn("-p polkit", args)
         self.assertNotIn("denial-plugins", args)
         self.assertIn(
@@ -1465,6 +1510,10 @@ class DenialTermuxTest(unittest.TestCase):
         )
         self.assertIn(
             f"-L{sysroot}/usr/lib",
+            env["CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS"],
+        )
+        self.assertIn(
+            "-Wl,-rpath,/data/data/com.termux/files/usr/lib",
             env["CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS"],
         )
         rustup_invocations = rustup_log.read_text().splitlines()

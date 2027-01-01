@@ -52,6 +52,7 @@ die() {
 }
 
 ELF_HELPER="$SCRIPT_DIR/lib/denial_termux_elf.py"
+TERMUX_RUNTIME_LIB=/data/data/com.termux/files/usr/lib
 
 verify_aarch64_bionic_elf() {
   local file="$1"
@@ -217,6 +218,60 @@ apply_settings_patches() {
   fi
 }
 
+patch_settings_wgpu_hal_wayland() {
+  local lockfile="$1"
+  local cargo_home="${CARGO_HOME:-${HOME:?HOME is required}/.cargo}"
+  local registry="$cargo_home/registry/src"
+
+  python3 - "$lockfile" "$registry" <<'PY'
+import pathlib
+import re
+import sys
+
+lockfile = pathlib.Path(sys.argv[1])
+registry = pathlib.Path(sys.argv[2])
+if not lockfile.is_file():
+    raise SystemExit(f"denial-termux: missing Settings lockfile: {lockfile}")
+lock = lockfile.read_text(encoding="utf-8")
+versions = re.findall(
+    r'name = "wgpu-hal"\nversion = "([^"]+)"', lock
+)
+if not versions:
+    raise SystemExit("denial-termux: Settings lockfile has no wgpu-hal package")
+if not registry.is_dir():
+    raise SystemExit(
+        "denial-termux: Cargo registry source directory missing after fetch"
+    )
+
+original = """        if cfg!(all(
+            unix,
+            not(target_os = "android"),
+            not(target_os = "macos"),
+"""
+patched = """        if cfg!(all(
+            unix,
+            not(target_os = "macos"),
+"""
+for version in versions:
+    matches = sorted(
+        registry.glob(f"*/wgpu-hal-{version}/src/vulkan/instance.rs")
+    )
+    if not matches:
+        raise SystemExit(
+            "denial-termux: wgpu-hal source missing from Cargo registry after fetch"
+        )
+    for path in matches:
+        text = path.read_text(encoding="utf-8")
+        if original in text:
+            path.write_text(text.replace(original, patched, 1), encoding="utf-8")
+        elif patched not in text:
+            raise SystemExit(
+                "denial-termux: unexpected wgpu-hal Vulkan instance source: "
+                f"{path}"
+            )
+PY
+}
+
 verify_settings_assets() {
   local dir="$1"
   local asset
@@ -340,7 +395,7 @@ rust_command() {
   export PKG_CONFIG_LIBDIR="$sysroot/usr/lib/pkgconfig:$sysroot/usr/share/pkgconfig"
 
   previous_rustflags="${CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS:-}"
-  rustflags="-C link-arg=-L$sysroot/usr/lib -C link-arg=-Wl,-rpath-link,$sysroot/usr/lib"
+  rustflags="-C link-arg=-L$sysroot/usr/lib -C link-arg=-Wl,-rpath-link,$sysroot/usr/lib -C link-arg=-Wl,-rpath,$TERMUX_RUNTIME_LIB"
   if [[ -n "$previous_rustflags" ]]; then
     rustflags+=" $previous_rustflags"
   fi
@@ -557,11 +612,22 @@ PY
   export PKG_CONFIG_LIBDIR="$sysroot/usr/lib/pkgconfig:$sysroot/usr/share/pkgconfig"
 
   previous_rustflags="${CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS:-}"
-  rustflags="-C link-arg=-L$sysroot/usr/lib -C link-arg=-Wl,-rpath-link,$sysroot/usr/lib"
+  rustflags="-C link-arg=-L$sysroot/usr/lib -C link-arg=-Wl,-rpath-link,$sysroot/usr/lib -C link-arg=-Wl,-rpath,$TERMUX_RUNTIME_LIB"
   if [[ -n "$previous_rustflags" ]]; then
     rustflags+=" $previous_rustflags"
   fi
   export CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS="$rustflags"
+
+  (
+    cd "$sources/denial-apps/apps/settings"
+    cargo fetch --locked --quiet --target aarch64-linux-android
+  ) || exit 1
+  # On target_os = "android", wgpu-hal omits VK_KHR_wayland_surface even
+  # though Settings presents through Chameleon's Vulkan Wayland WSI. Patch
+  # the fetched crate so the Vulkan backend exposes the Wayland surface
+  # extension on bionic.
+  patch_settings_wgpu_hal_wayland \
+    "$sources/denial-apps/apps/settings/Cargo.lock"
 
   (
     cd "$sources/denial-apps/apps/settings"

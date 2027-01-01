@@ -1,6 +1,8 @@
 //! Linux-only `polling` for Denial: the part of the polling 3.11 API that
 //! calloop 0.14 and async-io 2.6 use, backed by raw Linux `io_uring` with
-//! automatic fallback to `epoll_pwait2` / `epoll_wait`.
+//! automatic fallback to `epoll_pwait2` / `epoll_wait`. On Android the
+//! automatic backend is `epoll`, because Android's seccomp policy kills the
+//! process with `SIGSYS` on `io_uring_setup` instead of returning an error.
 //!
 //! In the default `io_uring` backend, `add`/`modify`/`delete` operations are
 //! batched in userspace and submitted directly through the mmap'd Submission
@@ -32,7 +34,9 @@ pub(crate) const WRITE_FLAGS: u32 = (libc::EPOLLOUT | libc::EPOLLHUP | libc::EPO
 /// Selects which kernel backend [`Poller::new_with_backend`] initializes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PollerBackend {
-    /// Try `io_uring` first and fall back to `epoll` if unavailable.
+    /// Try `io_uring` first and fall back to `epoll` if unavailable. On
+    /// Android this selects `epoll` directly, because seccomp kills the
+    /// process on `io_uring_setup`.
     Auto,
     /// Require the `io_uring` backend (return an error if unavailable).
     IoUring,
@@ -205,22 +209,31 @@ impl Poller {
             PollerBackend::IoUring => Ok(Poller {
                 backend: BackendImpl::IoUring(Box::new(IoUringPoller::new()?)),
             }),
-            PollerBackend::Auto => match IoUringPoller::new() {
-                Ok(uring) => Ok(Poller {
-                    backend: BackendImpl::IoUring(Box::new(uring)),
-                }),
-                Err(err)
-                    if matches!(
-                        err.raw_os_error(),
-                        Some(libc::ENOSYS | libc::EPERM | libc::EACCES | libc::EINVAL)
-                    ) =>
+            PollerBackend::Auto => {
+                #[cfg(target_os = "android")]
                 {
                     Ok(Poller {
                         backend: BackendImpl::Epoll(EpollPoller::new()?),
                     })
                 }
-                Err(err) => Err(err),
-            },
+                #[cfg(not(target_os = "android"))]
+                match IoUringPoller::new() {
+                    Ok(uring) => Ok(Poller {
+                        backend: BackendImpl::IoUring(Box::new(uring)),
+                    }),
+                    Err(err)
+                        if matches!(
+                            err.raw_os_error(),
+                            Some(libc::ENOSYS | libc::EPERM | libc::EACCES | libc::EINVAL)
+                        ) =>
+                    {
+                        Ok(Poller {
+                            backend: BackendImpl::Epoll(EpollPoller::new()?),
+                        })
+                    }
+                    Err(err) => Err(err),
+                }
+            }
         }
     }
 
@@ -555,6 +568,7 @@ fn interest_flags(interest: Event, mode: PollMode) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(not(target_os = "android"))]
     use std::io::Write;
     use std::sync::Arc;
 
@@ -562,19 +576,27 @@ mod tests {
     /// alone and says so, past the harness that hides a passing test's output.
     fn backends() -> &'static [PollerBackend] {
         const ALL: [PollerBackend; 2] = [PollerBackend::Epoll, PollerBackend::IoUring];
-        let Some(refusal) = io_uring_refusal() else {
-            return &ALL;
-        };
-        let thread = std::thread::current();
-        let test = thread.name().unwrap_or("test");
-        let notice = format!("{test}: io_uring skipped: {refusal}\n");
-        io::stderr().write_all(notice.as_bytes()).unwrap();
-        &ALL[..1]
+        #[cfg(target_os = "android")]
+        {
+            return &ALL[..1];
+        }
+        #[cfg(not(target_os = "android"))]
+        {
+            let Some(refusal) = io_uring_refusal() else {
+                return &ALL;
+            };
+            let thread = std::thread::current();
+            let test = thread.name().unwrap_or("test");
+            let notice = format!("{test}: io_uring skipped: {refusal}\n");
+            io::stderr().write_all(notice.as_bytes()).unwrap();
+            &ALL[..1]
+        }
     }
 
     /// Why this kernel runs no `io_uring` at all: built without it, turned off
     /// or, as in Lix's build sandbox, refused. The kernel is not asked for one
     /// of our rings: turning that down stays a failure.
+    #[cfg(not(target_os = "android"))]
     fn io_uring_refusal() -> Option<io::Error> {
         // SAFETY: Without parameters the call creates nothing and always fails.
         let rc = unsafe { libc::syscall(libc::SYS_io_uring_setup, 0, std::ptr::null_mut::<u8>()) };
@@ -630,6 +652,9 @@ mod tests {
     #[test]
     fn default_poller_uses_io_uring_on_supported_kernel() {
         let poller = Poller::new_with_backend(PollerBackend::Auto).unwrap();
+        #[cfg(target_os = "android")]
+        let expected = "epoll";
+        #[cfg(not(target_os = "android"))]
         let expected = match io_uring_refusal() {
             None => "io_uring",
             Some(_) => "epoll",

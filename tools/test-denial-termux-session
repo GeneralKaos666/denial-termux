@@ -35,7 +35,7 @@ def record(message):
 
 
 record("deniald:args:" + json.dumps(sys.argv[1:]))
-for key in sorted(k for k in os.environ if k.startswith(("DENIAL_", "XDG_"))):
+for key in sorted(k for k in os.environ if k.startswith(("DENIAL_", "XDG_", "LIBSEAT_", "LD_LIBRARY_PATH", "VK_"))):
     record(f"deniald:env:{key}={os.environ[key]}")
 if os.environ.get("TEST_MODE") == "restart":
     marker = os.environ["TEST_EVENTS"] + ".restarted"
@@ -52,6 +52,11 @@ import sys
 
 with open(os.environ["TEST_EVENTS"], "a") as events:
     events.write("chameleon:" + json.dumps(sys.argv[1:]) + "\n")
+    events.write(
+        "chameleon:LD_LIBRARY_PATH=" + os.environ.get("LD_LIBRARY_PATH", "") + "\n"
+    )
+    for key in ("VK_DRIVER_FILES", "VK_ICD_FILENAMES", "VK_LOADER_DRIVERS_SELECT"):
+        events.write(f"chameleon:env:{key}={os.environ.get(key, '')}\n")
 '''
 
 SYSTEMCTL_STUB = r'''#!/usr/bin/env python3
@@ -196,7 +201,14 @@ def main():
         # Outside Chameleon the launcher hands itself to the Chameleon session
         # wrapper and never starts the compositor itself.
         outside = Fixture(base, stubs, toolbin, "outside")
-        result = outside.run()
+        result = outside.run(
+            env={
+                "LD_LIBRARY_PATH": f"{outside.resolved_prefix}/lib:/opt/custom/lib",
+                "VK_DRIVER_FILES": "/bad/icd.json",
+                "VK_ICD_FILENAMES": "/bad/icd.json",
+                "VK_LOADER_DRIVERS_SELECT": "bad",
+            }
+        )
         assert result.returncode == 0, (result.returncode, result.stderr)
         lines = records(outside.events)
         assert_clean(lines)
@@ -206,6 +218,9 @@ def main():
             outside.resolved_launcher,
             "--inside-chameleon",
         ], chameleon
+        assert "chameleon:LD_LIBRARY_PATH=/opt/custom/lib" in lines, lines
+        for key in ("VK_DRIVER_FILES", "VK_ICD_FILENAMES", "VK_LOADER_DRIVERS_SELECT"):
+            assert f"chameleon:env:{key}=" in lines, (key, lines)
 
         # Inside Chameleon the shifted Chameleon DRM nodes reach deniald, with
         # the Termux path layout and first-milestone environment defaults.
@@ -215,6 +230,10 @@ def main():
                 "CHAMELEON_INIT": "1",
                 "CHAMELEON_DRM_CARD": "2",
                 "CHAMELEON_DRM_RENDER": "130",
+                "LD_LIBRARY_PATH": f"{inside.resolved_prefix}/lib:/opt/custom/lib",
+                "VK_DRIVER_FILES": "/bad/icd.json",
+                "VK_ICD_FILENAMES": "/bad/icd.json",
+                "VK_LOADER_DRIVERS_SELECT": "bad",
             }
         )
         assert result.returncode == 0, (result.returncode, result.stderr)
@@ -239,6 +258,10 @@ def main():
         env = find_env(lines)
         assert env["DENIAL_NO_VULKAN"] == "1", env
         assert env["DENIAL_POLKIT_AGENT"] == "0", env
+        assert env["LIBSEAT_BACKEND"] == "noop", env
+        assert env["LD_LIBRARY_PATH"] == "/opt/custom/lib", env
+        for key in ("VK_DRIVER_FILES", "VK_ICD_FILENAMES", "VK_LOADER_DRIVERS_SELECT"):
+            assert key not in env, (key, env)
         assert env["DENIAL_SHELL_PROFILE"] == "desktop", env
         assert env["DENIAL_SETTINGS_BINARY"] == str(
             inside.resolved_prefix / "opt/denial/bin/denial-settings"

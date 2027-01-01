@@ -74,14 +74,14 @@ fn implicit_only_plane_accepts_linear_renderer() {
 }
 
 #[test]
-fn implicit_only_plane_and_renderer_keep_linear_fallback() {
+fn implicit_only_plane_and_renderer_keep_implicit_fallback() {
     let plane = formats(&[(Fourcc::Xrgb8888, Modifier::Invalid)]);
     let renderer = formats(&[(Fourcc::Xrgb8888, Modifier::Invalid)]);
     assert_eq!(
         compatible_scanout_formats(&SCANOUT_FOURCCS, &[&plane], &renderer),
         vec![AtlasFormat {
             code: Fourcc::Xrgb8888,
-            modifiers: vec![Modifier::Linear],
+            modifiers: vec![Modifier::Invalid],
         }]
     );
 }
