@@ -36,7 +36,8 @@ ASSETS = (
 DEFAULT_DEPENDS = (
     "chameleon (>= 0.2.0), bash, coreutils, xkeyboard-config, "
     "libandroid-stub, libglvnd, vulkan-loader-generic, libdrm, libinput, "
-    "libseat, libudev-zero, libwayland, libxkbcommon, fontconfig, dbus, libc++"
+    "libseat, libudev-zero, libwayland, libxkbcommon, fontconfig, ttf-dejavu, "
+    "dbus, libc++"
 )
 
 DESKTOP_FILES = {

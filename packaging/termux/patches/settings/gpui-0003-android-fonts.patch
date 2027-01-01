@@ -1,0 +1,38 @@
+diff --git a/crates/gpui_renderer_wgpu/src/cosmic_text_system.rs b/crates/gpui_renderer_wgpu/src/cosmic_text_system.rs
+index a0c98e4..6eeaad7 100644
+--- a/crates/gpui_renderer_wgpu/src/cosmic_text_system.rs
++++ b/crates/gpui_renderer_wgpu/src/cosmic_text_system.rs
+@@ -200,6 +200,20 @@ impl FontMatchProperties {
+     }
+ }
+ 
++#[cfg(target_os = "android")]
++fn load_android_system_fonts(db: &mut cosmic_text::fontdb::Database) {
++    let termux_fonts = "/data/data/com.termux/files/usr/share/fonts";
++    if std::path::Path::new(termux_fonts).is_dir() {
++        db.load_fonts_dir(termux_fonts);
++    }
++    if let Ok(home) = std::env::var("HOME") {
++        let dir = std::path::PathBuf::from(home).join(".local/share/fonts");
++        if dir.is_dir() {
++            db.load_fonts_dir(dir);
++        }
++    }
++}
++
+ impl CosmicTextSystem {
+     /// Returns the selected face's weight and style, which may differ from the request.
+     pub fn font_weight_and_style(
+@@ -239,6 +253,12 @@ impl CosmicTextSystem {
+ 
+     pub fn new(system_font_fallback: &str) -> Self {
+         let font_system = FontSystem::new();
++        #[cfg(target_os = "android")]
++        let font_system = {
++            let mut font_system = font_system;
++            load_android_system_fonts(font_system.db_mut());
++            font_system
++        };
+ 
+         Self(RwLock::new(CosmicTextSystemState {
+             system_rendering_mode: SystemTextRenderingMode::default(),

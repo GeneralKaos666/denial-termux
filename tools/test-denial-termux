@@ -1242,6 +1242,27 @@ class DenialTermuxTest(unittest.TestCase):
             {
                 "Cargo.toml": "[workspace]\n",
                 "crates/gpui/src/lib.rs": 'pub fn value() -> &\'static str { "base" }\n',
+                "crates/gpui_renderer_wgpu/src/cosmic_text_system.rs": (
+                    "struct X;\n"
+                    "impl X {\n"
+                    "    }\n"
+                    "}\n"
+                    "\n"
+                    "impl CosmicTextSystem {\n"
+                    "    /// Returns the selected face's weight and style, which may differ from the request.\n"
+                    "    pub fn font_weight_and_style(\n"
+                    "        &self,\n"
+                    "        font_id: FontId,\n"
+                    "    ) -> Result<(gpui::FontWeight, gpui::FontStyle)> {\n"
+                    "        Ok(())\n"
+                    "    }\n"
+                    "\n"
+                    "    pub fn new(system_font_fallback: &str) -> Self {\n"
+                    "        let font_system = FontSystem::new();\n"
+                    "\n"
+                    "        Self(RwLock::new(CosmicTextSystemState {\n"
+                    "            system_rendering_mode: SystemTextRenderingMode::default(),\n"
+                ),
             },
         )
         settings_lock = {
@@ -1663,7 +1684,7 @@ class DenialTermuxTest(unittest.TestCase):
             "Depends: chameleon (>= 0.2.0), bash, coreutils, "
             "xkeyboard-config, libandroid-stub, libglvnd, "
             "vulkan-loader-generic, libdrm, libinput, libseat, libudev-zero, "
-            "libwayland, libxkbcommon, fontconfig, dbus, libc++\n",
+            "libwayland, libxkbcommon, fontconfig, ttf-dejavu, dbus, libc++\n",
         ):
             self.assertIn(line, control)
         self.assertNotIn("@VERSION@", control)

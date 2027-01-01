@@ -30,7 +30,8 @@ Download the artifact into `$HOME` (for example `~/downloads`), or run
 `termux-setup-storage` once and allow storage access if you prefer
 `~/storage/downloads`. Install the downloaded `.deb` in Termux on the NX789J
 reference phone. The package depends on `chameleon (>= 0.2.0)`, `bash`,
-`coreutils`, `xkeyboard-config` and Termux runtime libraries, so use `apt` to
+`coreutils`, `xkeyboard-config`, `ttf-dejavu` (Settings fonts) and Termux
+runtime libraries, so use `apt` to
 resolve dependencies if they are not already installed. `xkeyboard-config`
 (and `libxkbcommon`) come from the Termux x11 repository; enable it once with
 `pkg install x11-repo` if apt cannot find those packages:

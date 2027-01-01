@@ -4,7 +4,7 @@ Architecture: aarch64
 Maintainer: GeneralKaos666 <xkiller1177@gmail.com>
 Section: x11
 Priority: optional
-Depends: chameleon (>= 0.2.0), bash, coreutils, xkeyboard-config, libandroid-stub, libglvnd, vulkan-loader-generic, libdrm, libinput, libseat, libudev-zero, libwayland, libxkbcommon, fontconfig, dbus, libc++
+Depends: chameleon (>= 0.2.0), bash, coreutils, xkeyboard-config, libandroid-stub, libglvnd, vulkan-loader-generic, libdrm, libinput, libseat, libudev-zero, libwayland, libxkbcommon, fontconfig, ttf-dejavu, dbus, libc++
 Description: Denial Wayland compositor for Termux bionic under Project Chameleon
  Denial's Flutter-native compositor, shell bundle, Settings and session
  launcher packaged for aarch64 Termux under Project Chameleon's DRM/KMS
