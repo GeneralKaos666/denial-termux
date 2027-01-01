@@ -129,3 +129,82 @@ jobs:
           path: ${{ runner.temp }}/engine-artifact
           if-no-files-found: error
           retention-days: 14
+
+  shell:
+    name: Assemble Termux Dart shell bundle
+    needs: engine
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      DENIAL_TERMUX_CACHE_ROOT: ${{ github.workspace }}/.termux-cache
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install shell build dependencies
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends curl git unzip xz-utils
+
+      - name: Download engine view and manifest
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: termux-engine
+          path: ${{ runner.temp }}/engine
+
+      - name: Compute Flutter SDK cache key
+        id: sdk-key
+        run: |
+          set -euo pipefail
+          revision="$(tools/denial-termux lock flutter.revision)"
+          echo "key=denial-termux-flutter-sdk-$revision" >> "$GITHUB_OUTPUT"
+
+      - name: Restore Flutter SDK cache
+        id: sdk-cache
+        uses: actions/cache/restore@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        with:
+          path: .termux-cache/flutter-sdk
+          key: ${{ steps.sdk-key.outputs.key }}
+
+      - name: Assemble Termux Dart shell bundle
+        run: |
+          set -euo pipefail
+          tools/denial-termux shell \
+            --engine "$RUNNER_TEMP/engine" \
+            --out "$RUNNER_TEMP/bundle"
+
+      - name: Save Flutter SDK cache
+        if: steps.sdk-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        with:
+          path: .termux-cache/flutter-sdk
+          key: ${{ steps.sdk-key.outputs.key }}
+
+      - name: Verify bundle artifacts
+        run: |
+          set -euo pipefail
+          tools/denial-termux verify-bundle "$RUNNER_TEMP/bundle"
+          for path in \
+            lib/libapp.so \
+            lib/libflutter_engine.so \
+            data/icudtl.dat \
+            data/flutter_assets; do
+            test -e "$RUNNER_TEMP/bundle/$path"
+          done
+
+      - name: Prepare bundle artifact
+        run: |
+          set -euo pipefail
+          artifact="$RUNNER_TEMP/bundle-artifact"
+          rm -rf -- "$artifact"
+          mkdir -p -- "$artifact/bundle"
+          cp -a -- "$RUNNER_TEMP/bundle/." "$artifact/bundle/"
+
+      - name: Upload Dart shell bundle
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: termux-bundle
+          path: ${{ runner.temp }}/bundle-artifact
+          if-no-files-found: error
+          retention-days: 14

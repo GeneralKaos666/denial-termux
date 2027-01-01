@@ -423,6 +423,189 @@ class DenialTermuxTest(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0, result.stdout)
         self.assertIn("gen_snapshot", result.stderr)
 
+    @unittest.skipUnless(shutil.which("clang"), "clang is required")
+    def build_glibc_so(self, output):
+        directory = output.parent
+        stub_source = directory / "glibc-stub.c"
+        stub_source.write_text("void libc_stub(void) {}\n")
+        stub = directory / "libc.so.6"
+        subprocess.run(
+            [
+                "clang",
+                "--target=aarch64-linux-android26",
+                "-shared",
+                "-fPIC",
+                "-nostdlib",
+                "-Wl,-soname,libc.so.6",
+                "-o",
+                str(stub),
+                str(stub_source),
+            ],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        user_source = directory / "glibc-user.c"
+        user_source.write_text(
+            "extern void libc_stub(void);\nvoid app(void) { libc_stub(); }\n"
+        )
+        subprocess.run(
+            [
+                "clang",
+                "--target=aarch64-linux-android26",
+                "-shared",
+                "-fPIC",
+                "-nostdlib",
+                "-Wl,--no-as-needed",
+                "-o",
+                str(output),
+                str(user_source),
+                str(stub),
+            ],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+
+    @unittest.skipUnless(shutil.which("clang"), "clang is required")
+    def make_bundle(self):
+        root = self.tempdir()
+        bundle = root / "bundle"
+        (bundle / "lib").mkdir(parents=True)
+        (bundle / "data" / "flutter_assets").mkdir(parents=True)
+        self.build_engine_so(bundle / "lib" / "libapp.so", ["flutter_app_entry"])
+        self.build_engine_so(
+            bundle / "lib" / "libflutter_engine.so", self.DENIAL_EXPORTS
+        )
+        (bundle / "data" / "icudtl.dat").write_bytes(b"fake icu")
+        (bundle / "data" / "flutter_assets" / "AssetManifest.bin").write_bytes(
+            b"assets"
+        )
+        return bundle
+
+    @unittest.skipUnless(shutil.which("clang"), "clang is required")
+    def test_verify_bundle_accepts_complete_bundle(self):
+        bundle = self.make_bundle()
+        result = run_tool("verify-bundle", str(bundle))
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    @unittest.skipUnless(shutil.which("clang"), "clang is required")
+    def test_verify_bundle_rejects_missing_libapp(self):
+        bundle = self.make_bundle()
+        (bundle / "lib" / "libapp.so").unlink()
+        result = run_tool("verify-bundle", str(bundle))
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn("libapp.so", result.stderr)
+
+    @unittest.skipUnless(shutil.which("clang"), "clang is required")
+    def test_verify_bundle_rejects_missing_icudtl(self):
+        bundle = self.make_bundle()
+        (bundle / "data" / "icudtl.dat").unlink()
+        result = run_tool("verify-bundle", str(bundle))
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn("icudtl.dat", result.stderr)
+
+    @unittest.skipUnless(shutil.which("clang"), "clang is required")
+    def test_verify_bundle_rejects_empty_flutter_assets(self):
+        bundle = self.make_bundle()
+        for entry in (bundle / "data" / "flutter_assets").iterdir():
+            entry.unlink()
+        result = run_tool("verify-bundle", str(bundle))
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn("flutter_assets", result.stderr)
+
+    @unittest.skipUnless(shutil.which("clang"), "clang is required")
+    def test_verify_bundle_rejects_glibc_needed_elf(self):
+        for library in ("libapp.so", "libflutter_engine.so"):
+            with self.subTest(library=library):
+                bundle = self.make_bundle()
+                self.build_glibc_so(bundle / "lib" / library)
+                result = run_tool("verify-bundle", str(bundle))
+                self.assertNotEqual(result.returncode, 0, result.stdout)
+                self.assertIn("libc.so.6", result.stderr)
+
+    @unittest.skipUnless(shutil.which("clang"), "clang is required")
+    def test_shell_assembles_bundle_from_engine_and_flutter_sdk(self):
+        root = self.make_root()
+        (root / "dart_shell").mkdir()
+        (root / "dart_shell" / "pubspec.yaml").write_text(
+            "environment:\n  flutter: 3.50.3\n"
+        )
+        engine = self.make_engine_tree(self.DENIAL_EXPORTS)
+        target = engine / "engine-view" / "out" / "denial_linux_arm64_release"
+        (target / "icudtl.dat").write_bytes(b"pinned icu")
+
+        fixtures = self.tempdir()
+        fixture_libapp = fixtures / "libapp.so"
+        self.build_engine_so(fixture_libapp, ["flutter_app_entry"])
+        log = fixtures / "flutter.log"
+
+        sdk = self.tempdir()
+        (sdk / "bin").mkdir()
+        flutter = sdk / "bin" / "flutter"
+        flutter.write_text(
+            "#!/usr/bin/env bash\n"
+            "set -euo pipefail\n"
+            'printf "%s\\n" "$*" >> "$FAKE_FLUTTER_LOG"\n'
+            'if [[ "$1" == "pub" && "$2" == "get" ]]; then exit 0; fi\n'
+            'if [[ "$1" == "assemble" ]]; then\n'
+            '  out=""\n'
+            '  for arg in "$@"; do\n'
+            '    case "$arg" in --output=*) out="${arg#--output=}";; esac\n'
+            "  done\n"
+            '  mkdir -p "$out/lib" "$out/flutter_assets"\n'
+            '  cp "$FAKE_FLUTTER_LIBAPP" "$out/lib/libapp.so"\n'
+            '  printf "asset\\n" > "$out/flutter_assets/AssetManifest.bin"\n'
+            "  exit 0\n"
+            "fi\n"
+            "exit 1\n"
+        )
+        flutter.chmod(0o755)
+        out = self.tempdir() / "bundle"
+        result = run_tool(
+            "shell",
+            "--engine",
+            str(engine),
+            "--out",
+            str(out),
+            root=root,
+            env_extra={
+                "DENIAL_TERMUX_FLUTTER_SDK": str(sdk),
+                "DENIAL_TERMUX_JOBS": "3",
+                "FAKE_FLUTTER_LOG": str(log),
+                "FAKE_FLUTTER_LIBAPP": str(fixture_libapp),
+            },
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(
+            (out / "lib" / "libflutter_engine.so").read_bytes(),
+            (target / "libflutter_engine.so").read_bytes(),
+        )
+        self.assertEqual((out / "data" / "icudtl.dat").read_bytes(), b"pinned icu")
+        self.assertTrue((out / "lib" / "libapp.so").is_file())
+        self.assertTrue(
+            (out / "data" / "flutter_assets" / "AssetManifest.bin").is_file()
+        )
+        self.assertFalse((out / "flutter_assets").exists())
+        invocations = log.read_text().splitlines()
+        self.assertIn("pub get", invocations)
+        assemble = next(line for line in invocations if line.startswith("assemble "))
+        self.assertIn(f"--local-engine-src-path={engine / 'engine-view'}", assemble)
+        self.assertIn("--local-engine=denial_linux_arm64_release", assemble)
+        self.assertIn("--local-engine-host=denial_host_release", assemble)
+        self.assertIn("--suppress-analytics", assemble)
+        self.assertIn("--resource-pool-size=3", assemble)
+        self.assertIn("--output=", assemble)
+        self.assertIn("-dTargetFile=lib/main.dart", assemble)
+        self.assertIn("-dBuildMode=release", assemble)
+        self.assertIn("-dTargetPlatform=linux-arm64", assemble)
+        self.assertIn("-dDartObfuscation=false", assemble)
+        self.assertIn("-dTrackWidgetCreation=true", assemble)
+        self.assertIn("-dTreeShakeIcons=true", assemble)
+        self.assertIn("release_bundle_linux_arm64_assets", assemble)
+        verified = run_tool("verify-bundle", str(out))
+        self.assertEqual(verified.returncode, 0, verified.stderr)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

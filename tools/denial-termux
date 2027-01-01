@@ -17,6 +17,9 @@ Commands:
   sysroot --out DIR  Populate a Termux aarch64 sysroot in DIR
   engine --out DIR   Build and stage the Denial Flutter engine view and manifest
   verify-engine DIR  Verify the staged target engine, exports and host compiler
+  shell --engine DIR --out DIR
+                     Assemble the Dart shell bundle from a staged engine view
+  verify-bundle DIR  Verify the staged Dart shell bundle layout and ELFs
 
 Environment:
   DENIAL_TERMUX_ROOT Directory holding packaging/termux and settings
@@ -29,7 +32,9 @@ Environment:
   DENIAL_TERMUX_NDK  Android NDK r30 root (else ANDROID_NDK* from the environment)
   DENIAL_TERMUX_DEPOT_TOOLS
                      depot_tools directory (else gclient from PATH)
-  DENIAL_TERMUX_JOBS  Explicit Ninja parallelism
+  DENIAL_TERMUX_JOBS  Explicit Ninja and Flutter build parallelism
+  DENIAL_TERMUX_FLUTTER_SDK
+                     Reuse an existing Flutter SDK checkout for shell
 EOF
 }
 
@@ -38,41 +43,59 @@ die() {
   exit 1
 }
 
+verify_aarch64_bionic_elf() {
+  local file="$1"
+  local label="$2"
+  local header
+  local needed
+  local glibc
+
+  command -v readelf >/dev/null 2>&1 || die "missing required command: readelf"
+  header="$(readelf -h "$file" 2>/dev/null)" \
+    || die "cannot read ELF header: $label: $file"
+  grep -Eq 'Class:[[:space:]]+ELF64' <<<"$header" \
+    || die "$label is not ELF64: $file"
+  grep -Eq 'Machine:[[:space:]]+AArch64' <<<"$header" \
+    || die "$label is not AArch64: $file"
+  needed="$(readelf -d "$file" 2>/dev/null || true)"
+  glibc="$(grep -Eo '\[(libc\.so\.6|libm\.so\.6|libpthread\.so\.0|libdl\.so\.2|librt\.so\.1|libresolv\.so\.2)\]' <<<"$needed" || true)"
+  if [[ -n "$glibc" ]]; then
+    die "$label depends on glibc libraries: $file ($(tr '\n' ' ' <<<"$glibc"))"
+  fi
+}
+
+resolve_engine_paths() {
+  local dir="$1"
+
+  if [[ -f "$dir/engine-view/out/denial_linux_arm64_release/libflutter_engine.so" ]]; then
+    ENGINE_VIEW_DIR="$dir/engine-view"
+    ENGINE_TARGET_DIR="$ENGINE_VIEW_DIR/out/denial_linux_arm64_release"
+  elif [[ -f "$dir/out/denial_linux_arm64_release/libflutter_engine.so" ]]; then
+    ENGINE_VIEW_DIR="$dir"
+    ENGINE_TARGET_DIR="$ENGINE_VIEW_DIR/out/denial_linux_arm64_release"
+  elif [[ -f "$dir/libflutter_engine.so" ]]; then
+    ENGINE_VIEW_DIR=""
+    ENGINE_TARGET_DIR="$dir"
+  else
+    die "missing target engine in $dir"
+  fi
+}
+
 verify_engine_dir() {
   local dir="$1"
   local view_dir=""
   local target_output=""
   local target_engine=""
 
-  if [[ -f "$dir/engine-view/out/denial_linux_arm64_release/libflutter_engine.so" ]]; then
-    view_dir="$dir/engine-view"
-    target_output="$view_dir/out/denial_linux_arm64_release"
-  elif [[ -f "$dir/out/denial_linux_arm64_release/libflutter_engine.so" ]]; then
-    view_dir="$dir"
-    target_output="$view_dir/out/denial_linux_arm64_release"
-  elif [[ -f "$dir/libflutter_engine.so" ]]; then
-    target_output="$dir"
-  else
-    die "missing target engine in $dir"
-  fi
+  ENGINE_VIEW_DIR=""
+  ENGINE_TARGET_DIR=""
+  resolve_engine_paths "$dir"
+  view_dir="$ENGINE_VIEW_DIR"
+  target_output="$ENGINE_TARGET_DIR"
   target_engine="$target_output/libflutter_engine.so"
 
-  command -v readelf >/dev/null 2>&1 || die "missing required command: readelf"
   command -v nm >/dev/null 2>&1 || die "missing required command: nm"
-
-  local header
-  header="$(readelf -h "$target_engine" 2>/dev/null)" \
-    || die "cannot read ELF header: $target_engine"
-  grep -Eq 'Class:[[:space:]]+ELF64' <<<"$header" \
-    || die "target engine is not ELF64: $target_engine"
-  grep -Eq 'Machine:[[:space:]]+AArch64' <<<"$header" \
-    || die "target engine is not AArch64: $target_engine"
-
-  local needed
-  needed="$(readelf -d "$target_engine" 2>/dev/null || true)"
-  if grep -Eq '\(NEEDED\).*\[(libc\.so\.6|libm\.so\.6|libpthread\.so\.0|libdl\.so\.2|librt\.so\.1|libresolv\.so\.2)\]' <<<"$needed"; then
-    die "target engine depends on glibc libraries: $target_engine"
-  fi
+  verify_aarch64_bionic_elf "$target_engine" "target engine"
 
   local symbols
   symbols="$(nm -D --defined-only "$target_engine" 2>/dev/null | awk '{ print $3 }')" \
@@ -105,6 +128,212 @@ verify_engine_dir() {
     fi
   done
   [[ -n "$host_compiler" ]] || die "host compiler tool gen_snapshot is missing"
+}
+
+verify_bundle_dir() {
+  local dir="$1"
+  local library
+
+  command -v readelf >/dev/null 2>&1 || die "missing required command: readelf"
+  for library in libapp.so libflutter_engine.so; do
+    [[ -f "$dir/lib/$library" ]] \
+      || die "missing bundle library: $dir/lib/$library"
+  done
+  [[ -f "$dir/data/icudtl.dat" ]] \
+    || die "missing bundle ICU data: $dir/data/icudtl.dat"
+  [[ -d "$dir/data/flutter_assets" ]] \
+    || die "missing bundle flutter_assets: $dir/data/flutter_assets"
+  if [[ -z "$(find "$dir/data/flutter_assets" -mindepth 1 -print -quit 2>/dev/null)" ]]; then
+    die "empty bundle flutter_assets: $dir/data/flutter_assets"
+  fi
+  verify_aarch64_bionic_elf "$dir/lib/libapp.so" "bundle libapp.so"
+  verify_aarch64_bionic_elf \
+    "$dir/lib/libflutter_engine.so" "bundle libflutter_engine.so"
+}
+
+prepare_flutter_sdk() {
+  local cache_root="$1"
+  local checkout="$2"
+  local repo
+  local revision
+  local version
+
+  repo="$("$TOOL" lock flutter.repository)"
+  revision="$("$TOOL" lock flutter.revision)"
+  version="$(python3 - "$ROOT/dart_shell/pubspec.yaml" <<'PY'
+import pathlib
+import re
+import sys
+
+text = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8")
+match = re.search(r"^[ \t]*flutter:[ \t]*([0-9][^\s#]*)[ \t]*$", text, re.MULTILINE)
+if not match:
+    raise SystemExit("missing Flutter version in dart_shell/pubspec.yaml")
+print(match.group(1))
+PY
+)" || die "cannot read Flutter version from dart_shell/pubspec.yaml"
+
+  install -d -m 0755 "$cache_root"
+  if [[ ! -d "$checkout/.git" ]]; then
+    rm -rf -- "$checkout"
+    git init --quiet "$checkout"
+    git -C "$checkout" remote add origin "$repo"
+  fi
+  if [[ "$(git -C "$checkout" remote get-url origin 2>/dev/null || true)" != "$repo" ]]; then
+    git -C "$checkout" remote set-url origin "$repo"
+  fi
+  if ! git -C "$checkout" cat-file -e "$revision^{commit}" 2>/dev/null; then
+    git -C "$checkout" fetch --no-tags --depth=1 origin "$revision"
+  fi
+  git -C "$checkout" checkout --quiet --detach "$revision"
+  git -C "$checkout" reset --hard --quiet "$revision"
+  [[ "$(git -C "$checkout" rev-parse HEAD)" == "$revision" ]] \
+    || die "Denial Flutter SDK checkout did not stay at $revision"
+
+  if [[ "$(git -C "$checkout" rev-parse --verify "refs/tags/$version^{commit}" 2>/dev/null || true)" != "$revision" ]]; then
+    git -C "$checkout" tag --force "$version" "$revision" >/dev/null
+  fi
+  local version_file="$checkout/bin/cache/flutter.version.json"
+  if [[ -f "$version_file" ]]; then
+    if ! python3 - "$version_file" "$version" "$revision" <<'PY'
+import json
+import sys
+
+try:
+    with open(sys.argv[1], encoding="utf-8") as handle:
+        data = json.load(handle)
+except (OSError, ValueError):
+    raise SystemExit(1)
+if data.get("frameworkVersion") != sys.argv[2] \
+        or data.get("frameworkRevision") != sys.argv[3]:
+    raise SystemExit(1)
+PY
+    then
+      rm -f -- "$version_file"
+    fi
+  fi
+}
+
+shell_command() {
+  local engine=""
+  local out=""
+  local engine_view
+  local target_dir
+  local target_icu
+  local flutter_sdk
+  local flutter
+  local jobs
+  local dart_shell
+  local parent
+  local base
+  local staging
+
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --engine)
+        [[ $# -ge 2 ]] || die "--engine requires DIR"
+        engine="$2"
+        shift 2
+        ;;
+      --engine=*)
+        engine="${1#--engine=}"
+        shift
+        ;;
+      --out)
+        [[ $# -ge 2 ]] || die "--out requires DIR"
+        out="$2"
+        shift 2
+        ;;
+      --out=*)
+        out="${1#--out=}"
+        shift
+        ;;
+      -h | --help)
+        usage
+        return 0
+        ;;
+      *)
+        die "unknown shell option: $1"
+        ;;
+    esac
+  done
+  [[ -n "$engine" ]] || die "shell requires --engine DIR"
+  [[ -n "$out" ]] || die "shell requires --out DIR"
+  out="${out%/}"
+  [[ -n "$out" && "$out" != "/" ]] || die "refusing shell output path: $out"
+
+  ENGINE_VIEW_DIR=""
+  ENGINE_TARGET_DIR=""
+  resolve_engine_paths "$engine"
+  engine_view="$ENGINE_VIEW_DIR"
+  target_dir="$ENGINE_TARGET_DIR"
+  [[ -n "$engine_view" ]] \
+    || die "engine view is required for shell assembly: $engine"
+  verify_engine_dir "$engine"
+  target_icu="$target_dir/icudtl.dat"
+  [[ -f "$target_icu" ]] || die "missing target engine ICU data: $target_icu"
+
+  CACHE_ROOT="${DENIAL_TERMUX_CACHE_ROOT:-${XDG_CACHE_HOME:-${HOME:?HOME is required}/.cache}/denial/termux}"
+  flutter_sdk="${DENIAL_TERMUX_FLUTTER_SDK:-}"
+  if [[ -n "$flutter_sdk" ]]; then
+    [[ -x "$flutter_sdk/bin/flutter" ]] \
+      || die "Flutter SDK has no bin/flutter: $flutter_sdk"
+  else
+    flutter_sdk="$CACHE_ROOT/flutter-sdk"
+    prepare_flutter_sdk "$CACHE_ROOT" "$flutter_sdk"
+    [[ -x "$flutter_sdk/bin/flutter" ]] \
+      || die "Flutter SDK has no bin/flutter: $flutter_sdk"
+  fi
+  flutter="$flutter_sdk/bin/flutter"
+  jobs="${DENIAL_TERMUX_JOBS:-$(nproc)}"
+  [[ "$jobs" =~ ^[1-9][0-9]*$ ]] \
+    || die "DENIAL_TERMUX_JOBS must be a positive integer"
+  dart_shell="$ROOT/dart_shell"
+  [[ -f "$dart_shell/pubspec.yaml" ]] \
+    || die "missing Dart shell package: $dart_shell"
+
+  parent="$(dirname -- "$out")"
+  base="$(basename -- "$out")"
+  install -d -m 0755 "$parent"
+  staging="$(mktemp -d -- "$parent/.${base}.XXXXXX")"
+  cleanup_shell_staging() {
+    rm -rf --one-file-system -- "$staging"
+  }
+  trap cleanup_shell_staging EXIT
+
+  (
+    cd "$dart_shell"
+    "$flutter" pub get
+    "$flutter" assemble \
+      --local-engine-src-path="$engine_view" \
+      --local-engine=denial_linux_arm64_release \
+      --local-engine-host=denial_host_release \
+      --suppress-analytics \
+      --resource-pool-size="$jobs" \
+      --output="$staging" \
+      -dTargetFile=lib/main.dart \
+      -dBuildMode=release \
+      -dTargetPlatform=linux-arm64 \
+      -dDartObfuscation=false \
+      -dTrackWidgetCreation=true \
+      -dTreeShakeIcons=true \
+      release_bundle_linux_arm64_assets
+  )
+
+  [[ -f "$staging/lib/libapp.so" ]] \
+    || die "flutter assemble did not write libapp.so"
+  [[ -d "$staging/flutter_assets" ]] \
+    || die "flutter assemble did not write flutter_assets"
+  mkdir -p -- "$staging/data" "$staging/lib"
+  rm -rf --one-file-system -- "$staging/data/flutter_assets"
+  mv -- "$staging/flutter_assets" "$staging/data/flutter_assets"
+  install -m 0755 -- "$target_dir/libflutter_engine.so" \
+    "$staging/lib/libflutter_engine.so"
+  install -m 0644 -- "$target_icu" "$staging/data/icudtl.dat"
+  verify_bundle_dir "$staging"
+  rm -rf --one-file-system -- "$out"
+  mv -- "$staging" "$out"
+  trap - EXIT
 }
 
 prepare_engine_checkout() {
@@ -727,6 +956,13 @@ engine)
 verify-engine)
   [[ $# -eq 1 ]] || die "usage: denial-termux verify-engine DIR"
   verify_engine_dir "$1"
+  ;;
+shell)
+  shell_command "$@"
+  ;;
+verify-bundle)
+  [[ $# -eq 1 ]] || die "usage: denial-termux verify-bundle DIR"
+  verify_bundle_dir "$1"
   ;;
 -h | --help | help)
   usage
