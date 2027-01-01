@@ -103,7 +103,7 @@ jobs:
     timeout-minutes: 360
     env:
       DENIAL_TERMUX_CACHE_ROOT: ${{ github.workspace }}/.termux-cache
-      DENIAL_TERMUX_SYSROOT: ${{ runner.temp }}/termux-sysroot
+      DENIAL_TERMUX_SYSROOT: ${{ github.workspace }}/.termux-sysroot
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -299,7 +299,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     env:
-      DENIAL_TERMUX_SYSROOT: ${{ runner.temp }}/termux-sysroot
+      DENIAL_TERMUX_SYSROOT: ${{ github.workspace }}/.termux-sysroot
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -394,7 +394,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     env:
-      DENIAL_TERMUX_SYSROOT: ${{ runner.temp }}/termux-sysroot
+      DENIAL_TERMUX_SYSROOT: ${{ github.workspace }}/.termux-sysroot
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
