@@ -93,6 +93,7 @@ jobs:
           tools/denial-termux verify-engine "$RUNNER_TEMP/engine"
           target="$RUNNER_TEMP/engine/engine-view/out/denial_linux_arm64_release/libflutter_engine.so"
           test -f "$target"
+          test -f "$RUNNER_TEMP/engine/engine-view/out/denial_linux_arm64_release/icudtl.dat"
           readelf -h "$target" | grep -Eq 'Machine:[[:space:]]+AArch64'
           for symbol in \
             FlutterEngineGetProcAddresses \

@@ -58,9 +58,10 @@ verify_aarch64_bionic_elf() {
   grep -Eq 'Machine:[[:space:]]+AArch64' <<<"$header" \
     || die "$label is not AArch64: $file"
   needed="$(readelf -d "$file" 2>/dev/null || true)"
-  glibc="$(grep -Eo '\[(libc\.so\.6|libm\.so\.6|libpthread\.so\.0|libdl\.so\.2|librt\.so\.1|libresolv\.so\.2)\]' <<<"$needed" || true)"
+  glibc="$(grep -E '\(NEEDED\).*\[(libc\.so\.6|libm\.so\.6|libpthread\.so\.0|libdl\.so\.2|librt\.so\.1|libresolv\.so\.2)\]' <<<"$needed" || true)"
   if [[ -n "$glibc" ]]; then
-    die "$label depends on glibc libraries: $file ($(tr '\n' ' ' <<<"$glibc"))"
+    glibc="$(grep -Eo '\[(libc\.so\.6|libm\.so\.6|libpthread\.so\.0|libdl\.so\.2|librt\.so\.1|libresolv\.so\.2)\]' <<<"$glibc" | tr '\n' ' ')"
+    die "$label depends on glibc libraries: $file ($glibc)"
   fi
 }
 
@@ -191,7 +192,7 @@ PY
     || die "Denial Flutter SDK checkout did not stay at $revision"
 
   if [[ "$(git -C "$checkout" rev-parse --verify "refs/tags/$version^{commit}" 2>/dev/null || true)" != "$revision" ]]; then
-    git -C "$checkout" tag --force "$version" "$revision" >/dev/null
+    git -C "$checkout" -c tag.gpgsign=false tag --force "$version" "$revision" >/dev/null
   fi
   local version_file="$checkout/bin/cache/flutter.version.json"
   if [[ -f "$version_file" ]]; then
@@ -271,7 +272,10 @@ shell_command() {
     || die "engine view is required for shell assembly: $engine"
   verify_engine_dir "$engine"
   target_icu="$target_dir/icudtl.dat"
-  [[ -f "$target_icu" ]] || die "missing target engine ICU data: $target_icu"
+  if [[ ! -f "$target_icu" && -f "$engine_view/out/denial_host_release/icudtl.dat" ]]; then
+    target_icu="$engine_view/out/denial_host_release/icudtl.dat"
+  fi
+  [[ -f "$target_icu" ]] || die "missing engine ICU data: $target_dir/icudtl.dat"
 
   CACHE_ROOT="${DENIAL_TERMUX_CACHE_ROOT:-${XDG_CACHE_HOME:-${HOME:?HOME is required}/.cache}/denial/termux}"
   flutter_sdk="${DENIAL_TERMUX_FLUTTER_SDK:-}"
@@ -317,7 +321,7 @@ shell_command() {
       -dDartObfuscation=false \
       -dTrackWidgetCreation=true \
       -dTreeShakeIcons=true \
-      release_bundle_linux_arm64_assets
+      release_bundle_linux-arm64_assets
   )
 
   [[ -f "$staging/lib/libapp.so" ]] \
@@ -645,6 +649,7 @@ build_engine_entry() {
   local target_out="$build_root/out/denial_linux_arm64_release"
   local -a host_targets=(
     libflutter_engine.so
+    icudtl.dat
     dart_sdk
     flutter/sky/packages/sky_engine:sky_engine
     flutter_patched_sdk/platform_strong.dill
@@ -654,6 +659,7 @@ build_engine_entry() {
   )
   local -a target_targets=(
     libflutter_engine.so
+    icudtl.dat
     flutter/sky/packages/sky_engine:sky_engine
     flutter_patched_sdk/platform_strong.dill
     gen_snapshot
@@ -675,6 +681,11 @@ build_engine_entry() {
     || die "host gen_snapshot was not built: $host_out/gen_snapshot"
   [[ -x "$target_out/clang_x64/gen_snapshot" ]] \
     || die "target host gen_snapshot was not built: $target_out/clang_x64/gen_snapshot"
+  if [[ ! -f "$target_out/icudtl.dat" && -f "$host_out/icudtl.dat" ]]; then
+    install -m 0644 -- "$host_out/icudtl.dat" "$target_out/icudtl.dat"
+  fi
+  [[ -f "$target_out/icudtl.dat" ]] \
+    || die "target engine ICU data was not built: $target_out/icudtl.dat"
 
   local staging_entry
   staging_entry="$(mktemp -d -- "$cache_root/engine/.${key}.XXXXXX")"

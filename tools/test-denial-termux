@@ -339,6 +339,8 @@ class DenialTermuxTest(unittest.TestCase):
         (host / "libflutter_engine.so").write_bytes(
             (target / "libflutter_engine.so").read_bytes()
         )
+        (target / "icudtl.dat").write_bytes(b"target icu")
+        (host / "icudtl.dat").write_bytes(b"host icu")
         for tool in (target / "clang_x64" / "gen_snapshot", host / "gen_snapshot"):
             tool.parent.mkdir(parents=True, exist_ok=True)
             tool.write_text("#!/bin/sh\nexit 0\n")
@@ -369,6 +371,11 @@ class DenialTermuxTest(unittest.TestCase):
         self.assertTrue(
             (out / "engine-view" / "out" / "denial_linux_arm64_release"
              / "libflutter_engine.so").is_file()
+        )
+        self.assertEqual(
+            (out / "engine-view" / "out" / "denial_linux_arm64_release"
+             / "icudtl.dat").read_bytes(),
+            b"target icu",
         )
         self.assertEqual(
             os.readlink(out / "engine-view" / "flutter"), str(cache / "checkout")
@@ -525,21 +532,20 @@ class DenialTermuxTest(unittest.TestCase):
                 self.assertIn("libc.so.6", result.stderr)
 
     @unittest.skipUnless(shutil.which("clang"), "clang is required")
-    def test_shell_assembles_bundle_from_engine_and_flutter_sdk(self):
-        root = self.make_root()
+    def prepare_shell_root(self, source_lock=None):
+        root = self.make_root(source_lock=source_lock)
         (root / "dart_shell").mkdir()
         (root / "dart_shell" / "pubspec.yaml").write_text(
             "environment:\n  flutter: 3.50.3\n"
         )
-        engine = self.make_engine_tree(self.DENIAL_EXPORTS)
-        target = engine / "engine-view" / "out" / "denial_linux_arm64_release"
-        (target / "icudtl.dat").write_bytes(b"pinned icu")
+        return root
 
+    @unittest.skipUnless(shutil.which("clang"), "clang is required")
+    def make_fake_flutter_sdk(self):
         fixtures = self.tempdir()
         fixture_libapp = fixtures / "libapp.so"
         self.build_engine_so(fixture_libapp, ["flutter_app_entry"])
         log = fixtures / "flutter.log"
-
         sdk = self.tempdir()
         (sdk / "bin").mkdir()
         flutter = sdk / "bin" / "flutter"
@@ -561,6 +567,15 @@ class DenialTermuxTest(unittest.TestCase):
             "exit 1\n"
         )
         flutter.chmod(0o755)
+        return sdk, log, fixture_libapp
+
+    @unittest.skipUnless(shutil.which("clang"), "clang is required")
+    def test_shell_assembles_bundle_from_engine_and_flutter_sdk(self):
+        root = self.prepare_shell_root()
+        engine = self.make_engine_tree(self.DENIAL_EXPORTS)
+        target = engine / "engine-view" / "out" / "denial_linux_arm64_release"
+        (target / "icudtl.dat").write_bytes(b"pinned icu")
+        sdk, log, fixture_libapp = self.make_fake_flutter_sdk()
         out = self.tempdir() / "bundle"
         result = run_tool(
             "shell",
@@ -602,10 +617,139 @@ class DenialTermuxTest(unittest.TestCase):
         self.assertIn("-dDartObfuscation=false", assemble)
         self.assertIn("-dTrackWidgetCreation=true", assemble)
         self.assertIn("-dTreeShakeIcons=true", assemble)
-        self.assertIn("release_bundle_linux_arm64_assets", assemble)
+        self.assertIn("release_bundle_linux-arm64_assets", assemble)
         verified = run_tool("verify-bundle", str(out))
         self.assertEqual(verified.returncode, 0, verified.stderr)
 
+    @unittest.skipUnless(shutil.which("clang"), "clang is required")
+    def test_shell_falls_back_to_host_icudtl(self):
+        root = self.prepare_shell_root()
+        engine = self.make_engine_tree(self.DENIAL_EXPORTS)
+        host = engine / "engine-view" / "out" / "denial_host_release"
+        host.mkdir(parents=True)
+        (host / "icudtl.dat").write_bytes(b"host icu")
+        sdk, log, fixture_libapp = self.make_fake_flutter_sdk()
+        out = self.tempdir() / "bundle"
+        result = run_tool(
+            "shell",
+            "--engine",
+            str(engine),
+            "--out",
+            str(out),
+            root=root,
+            env_extra={
+                "DENIAL_TERMUX_FLUTTER_SDK": str(sdk),
+                "DENIAL_TERMUX_JOBS": "2",
+                "FAKE_FLUTTER_LOG": str(log),
+                "FAKE_FLUTTER_LIBAPP": str(fixture_libapp),
+            },
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual((out / "data" / "icudtl.dat").read_bytes(), b"host icu")
+
+    @unittest.skipUnless(shutil.which("clang"), "clang is required")
+    def test_shell_rejects_missing_engine_icudtl(self):
+        root = self.prepare_shell_root()
+        engine = self.make_engine_tree(self.DENIAL_EXPORTS)
+        sdk, log, fixture_libapp = self.make_fake_flutter_sdk()
+        out = self.tempdir() / "bundle"
+        result = run_tool(
+            "shell",
+            "--engine",
+            str(engine),
+            "--out",
+            str(out),
+            root=root,
+            env_extra={
+                "DENIAL_TERMUX_FLUTTER_SDK": str(sdk),
+                "DENIAL_TERMUX_JOBS": "2",
+                "FAKE_FLUTTER_LOG": str(log),
+                "FAKE_FLUTTER_LIBAPP": str(fixture_libapp),
+            },
+        )
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn("icudtl.dat", result.stderr)
+        self.assertFalse(out.exists())
+
+    @unittest.skipUnless(
+        shutil.which("clang") and shutil.which("git"), "clang and git are required"
+    )
+    def test_shell_checks_out_pinned_flutter_sdk(self):
+        sdk_source, log, fixture_libapp = self.make_fake_flutter_sdk()
+        repository = self.tempdir() / "flutter-repo"
+        (repository / "bin").mkdir(parents=True)
+        shutil.copy2(sdk_source / "bin" / "flutter", repository / "bin" / "flutter")
+        subprocess.run(["git", "init", "--quiet", str(repository)], check=True)
+        subprocess.run(["git", "-C", str(repository), "add", "."], check=True)
+        subprocess.run(
+            [
+                "git",
+                "-C",
+                str(repository),
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.com",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "--quiet",
+                "-m",
+                "test",
+            ],
+            check=True,
+        )
+        revision = subprocess.run(
+            ["git", "-C", str(repository), "rev-parse", "HEAD"],
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout.strip()
+        lock = json.loads(
+            (ROOT / "packaging" / "termux" / "source-lock.json").read_text()
+        )
+        lock["flutter"] = {
+            "repository": f"file://{repository}",
+            "revision": revision,
+        }
+        root = self.prepare_shell_root(source_lock=json.dumps(lock))
+        cache = self.tempdir()
+        engine = self.make_engine_tree(self.DENIAL_EXPORTS)
+        target = engine / "engine-view" / "out" / "denial_linux_arm64_release"
+        (target / "icudtl.dat").write_bytes(b"pinned icu")
+        out = self.tempdir() / "bundle"
+        result = run_tool(
+            "shell",
+            "--engine",
+            str(engine),
+            "--out",
+            str(out),
+            root=root,
+            env_extra={
+                "DENIAL_TERMUX_CACHE_ROOT": str(cache),
+                "DENIAL_TERMUX_JOBS": "2",
+                "FAKE_FLUTTER_LOG": str(log),
+                "FAKE_FLUTTER_LIBAPP": str(fixture_libapp),
+            },
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        checkout = cache / "flutter-sdk"
+        head = subprocess.run(
+            ["git", "-C", str(checkout), "rev-parse", "HEAD"],
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout.strip()
+        self.assertEqual(head, revision)
+        tag = subprocess.run(
+            ["git", "-C", str(checkout), "rev-parse", "refs/tags/3.50.3^{commit}"],
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout.strip()
+        self.assertEqual(tag, revision)
+        verified = run_tool("verify-bundle", str(out))
+        self.assertEqual(verified.returncode, 0, verified.stderr)
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
