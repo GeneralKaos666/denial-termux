@@ -552,6 +552,13 @@ jobs:
           name: termux-settings
           path: ${{ runner.temp }}/settings
 
+      - name: Restore executable modes for packaged engine tools
+        run: |
+          set -euo pipefail
+          find "$RUNNER_TEMP/engine/engine-view/out" -type f \
+            \( -name gen_snapshot -o -name impellerc -o -name font-subset \) \
+            -exec chmod +x {} +
+
       - name: Build and verify Termux package
         run: |
           set -euo pipefail
