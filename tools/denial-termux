@@ -536,6 +536,11 @@ PY
     prepare_settings_sources "$sources" "$name" "$repo" "$revision"
   done <<<"$lock_entries"
   apply_settings_patches "$sources"
+  if [[ -d "$ROOT/packaging/termux/crates/wayland-cursor" ]]; then
+    rm -rf -- "$sources/denial-apps/apps/settings/wayland-cursor"
+    cp -a -- "$ROOT/packaging/termux/crates/wayland-cursor" \
+      "$sources/denial-apps/apps/settings/wayland-cursor"
+  fi
 
   target_dir="${CARGO_TARGET_DIR:-$sources/target}"
   if [[ "$target_dir" != /* ]]; then
@@ -1616,6 +1621,7 @@ else:
     add_value("settings.override", lock.get("settings"))
     add_file(root / "settings" / "SOURCE_LOCK.json", "settings/SOURCE_LOCK.json")
     add_dir(root / "packaging" / "termux" / "patches" / "settings", "patches/settings")
+    add_dir(root / "packaging" / "termux" / "crates", "crates")
     add_file(root / "packaging" / "termux" / "sysroot.toml", "sysroot.toml")
 
 print(digest.hexdigest())

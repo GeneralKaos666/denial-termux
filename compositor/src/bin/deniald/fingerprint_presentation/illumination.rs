@@ -43,8 +43,8 @@ impl Default for PanelInfo {
         }
     }
 }
-const GET_INFO: libc::c_ulong = 0x8040_6100;
-const SET: libc::c_ulong = 0x4004_6101;
+const GET_INFO: libc::Ioctl = 0x8040_6100u32 as _;
+const SET: libc::Ioctl = 0x4004_6101u32 as _;
 
 fn info(fd: &OwnedFd) -> io::Result<PanelInfo> {
     let mut value = PanelInfo::default();

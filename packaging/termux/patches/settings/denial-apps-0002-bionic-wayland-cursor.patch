@@ -1,0 +1,22 @@
+diff --git a/apps/settings/Cargo.toml b/apps/settings/Cargo.toml
+--- a/apps/settings/Cargo.toml
++++ b/apps/settings/Cargo.toml
+@@ -41,3 +41,6 @@
+ lto = "thin"
+ strip = true
+ codegen-units = 1
++
++[patch.crates-io]
++wayland-cursor = { path = "wayland-cursor" }
+diff --git a/apps/settings/Cargo.lock b/apps/settings/Cargo.lock
+--- a/apps/settings/Cargo.lock
++++ b/apps/settings/Cargo.lock
+@@ -5410,8 +5410,6 @@
+ [[package]]
+ name = "wayland-cursor"
+ version = "0.31.14"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "4a52d18780be9b1314328a3de5f930b73d2200112e3849ca6cb11822793fb34d"
+ dependencies = [
+  "rustix",
+  "wayland-client",
