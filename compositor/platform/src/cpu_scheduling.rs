@@ -75,6 +75,20 @@ const SCHED_FLAG_UTIL_CLAMP_MIN: libc::c_int = 0x20;
 const SCHED_FLAG_UTIL_CLAMP_MAX: libc::c_int = 0x40;
 const RLIMIT_RTTIME: libc::c_int = 15;
 
+#[inline]
+fn errno_location() -> *mut libc::c_int {
+    #[cfg(target_os = "android")]
+    {
+        // SAFETY: bionic's `__errno` returns the calling thread's errno pointer.
+        unsafe { libc::__errno() }
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        // SAFETY: glibc/musl's `__errno_location` returns the calling thread's errno pointer.
+        unsafe { libc::__errno_location() }
+    }
+}
+
 struct OutputsVisibilityState {
     visible: bool,
     wake_epoch: u64,
@@ -1359,12 +1373,13 @@ fn current_nice() -> io::Result<libc::c_int> {
 fn nice_for_tid(tid: libc::pid_t) -> io::Result<libc::c_int> {
     // getpriority may legitimately return -1, so errno must distinguish that
     // value from an error.
+    let errno = errno_location();
     // SAFETY: errno is thread-local and `tid` selects a Linux task owned by
     // this process (or the current thread when zero).
     unsafe {
-        *libc::__errno_location() = 0;
+        *errno = 0;
         let nice = libc::getpriority(libc::PRIO_PROCESS, tid as libc::id_t);
-        let error = *libc::__errno_location();
+        let error = *errno;
         if nice == -1 && error != 0 {
             Err(io::Error::from_raw_os_error(error))
         } else {
@@ -1461,8 +1476,9 @@ fn install_sigxcpu_handler() -> io::Result<()> {
 }
 
 unsafe extern "C" fn handle_sigxcpu(_signal: libc::c_int) {
+    let errno = errno_location();
     // SAFETY: errno storage is thread-local and valid in a signal handler.
-    let saved_errno = unsafe { *libc::__errno_location() };
+    let saved_errno = unsafe { *errno };
     RT_BUDGET_EXCEEDED.store(true, Ordering::SeqCst);
     RT_PRIORITY.store(0, Ordering::SeqCst);
     RT_OVERRUN_EVENTS.fetch_add(1, Ordering::SeqCst);
@@ -1528,7 +1544,7 @@ unsafe extern "C" fn handle_sigxcpu(_signal: libc::c_int) {
     };
     // SAFETY: restore the interrupted thread's errno before returning.
     unsafe {
-        *libc::__errno_location() = saved_errno;
+        *errno = saved_errno;
     }
 }
 

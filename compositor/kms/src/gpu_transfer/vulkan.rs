@@ -1041,8 +1041,8 @@ fn device_number(fd: RawFd) -> Result<libc::dev_t> {
 fn node_matches(device: libc::dev_t, major: i64, minor: i64) -> bool {
     major >= 0
         && minor >= 0
-        && u64::from(libc::major(device)) == major as u64
-        && u64::from(libc::minor(device)) == minor as u64
+        && u64::from(libc::major(device) as u32) == major as u64
+        && u64::from(libc::minor(device) as u32) == minor as u64
 }
 
 fn same_backing(a: RawFd, b: RawFd) -> Result<bool> {
@@ -1157,22 +1157,22 @@ mod tests {
     #[test]
     fn explicit_channel_and_alpha_mapping() {
         assert_eq!(
-            image_format(Fourcc::Argb8888),
-            Some(vk::Format::B8G8R8A8_UNORM)
+            image_format(Fourcc::Argb8888).map(vk::Format::as_raw),
+            Some(vk::Format::B8G8R8A8_UNORM.as_raw())
         );
         assert_eq!(
-            image_format(Fourcc::Xrgb8888),
-            Some(vk::Format::B8G8R8A8_UNORM)
+            image_format(Fourcc::Xrgb8888).map(vk::Format::as_raw),
+            Some(vk::Format::B8G8R8A8_UNORM.as_raw())
         );
         assert_eq!(
-            image_format(Fourcc::Abgr8888),
-            Some(vk::Format::R8G8B8A8_UNORM)
+            image_format(Fourcc::Abgr8888).map(vk::Format::as_raw),
+            Some(vk::Format::R8G8B8A8_UNORM.as_raw())
         );
         assert_eq!(
-            image_format(Fourcc::Xbgr8888),
-            Some(vk::Format::R8G8B8A8_UNORM)
+            image_format(Fourcc::Xbgr8888).map(vk::Format::as_raw),
+            Some(vk::Format::R8G8B8A8_UNORM.as_raw())
         );
-        assert_eq!(image_format(Fourcc::Nv12), None);
+        assert_eq!(image_format(Fourcc::Nv12).map(vk::Format::as_raw), None);
     }
 
     #[test]

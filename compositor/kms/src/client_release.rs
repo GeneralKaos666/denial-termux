@@ -107,7 +107,7 @@ pub fn merge(first: &OwnedFd, second: &OwnedFd) -> std::io::Result<OwnedFd> {
         pad: 0,
     };
     // SAFETY: SYNC_IOC_MERGE reads fd2 and writes `fence` in this struct.
-    let result = unsafe { libc::ioctl(first.as_raw_fd(), SYNC_IOC_MERGE, &mut data) };
+    let result = unsafe { libc::ioctl(first.as_raw_fd(), SYNC_IOC_MERGE as _, &mut data) };
     if result < 0 {
         return Err(std::io::Error::last_os_error());
     }
