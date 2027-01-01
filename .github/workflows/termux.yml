@@ -552,12 +552,16 @@ jobs:
           name: termux-settings
           path: ${{ runner.temp }}/settings
 
-      - name: Restore executable modes for packaged engine tools
+      - name: Restore executable modes for packaged tools
         run: |
           set -euo pipefail
           find "$RUNNER_TEMP/engine/engine-view/out" -type f \
             \( -name gen_snapshot -o -name impellerc -o -name font-subset \) \
             -exec chmod +x {} +
+          chmod +x \
+            "$RUNNER_TEMP/rust/deniald" \
+            "$RUNNER_TEMP/rust/denialctl" \
+            "$RUNNER_TEMP/settings/denial-settings"
 
       - name: Build and verify Termux package
         run: |
