@@ -18,6 +18,8 @@ const SOFTWARE_SOCKET: &str = "/run/gatekeeper/software.sock";
 const ENROLL_DIRECTORY: &str = "/run/fingerprint-enroll";
 const ENROLL_SOCKET: &str = "/run/fingerprint-enroll/enroll.sock";
 const LIMIT: Duration = Duration::from_secs(25);
+// Linux/Android ABI value; libc omits AT_EACCESS for Android.
+const AT_EACCESS: libc::c_int = 0x200;
 
 /// A provider's socket this process may connect to. Right after an upgrade
 /// the user joins the provider's group only from their next session; until
@@ -33,7 +35,7 @@ fn listening(path: &str) -> bool {
                 libc::AT_FDCWD,
                 c_path.as_ptr(),
                 libc::R_OK | libc::W_OK,
-                libc::AT_EACCESS,
+                AT_EACCESS,
             )
         } == 0
 }

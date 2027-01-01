@@ -209,3 +209,92 @@ jobs:
           path: ${{ runner.temp }}/bundle-artifact
           if-no-files-found: error
           retention-days: 14
+
+  rust:
+    name: Cross-build Termux Rust compositor
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      DENIAL_TERMUX_SYSROOT: ${{ runner.temp }}/termux-sysroot
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install Rust build dependencies
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends binutils curl pkg-config unzip
+
+      - name: Install Android NDK r30
+        run: |
+          set -euo pipefail
+          ndk_dir="$RUNNER_TEMP/android-ndk-r30"
+          if [[ ! -x "$ndk_dir/toolchains/llvm/prebuilt/linux-x86_64/bin/clang" ]]; then
+            curl -fsSL -o "$RUNNER_TEMP/android-ndk-r30-linux.zip" \
+              https://dl.google.com/android/repository/android-ndk-r30-linux.zip
+            echo "5107f898313790e449e87eee2183d9a20602dee9  $RUNNER_TEMP/android-ndk-r30-linux.zip" | sha1sum -c -
+            unzip -q "$RUNNER_TEMP/android-ndk-r30-linux.zip" -d "$RUNNER_TEMP"
+            rm -f "$RUNNER_TEMP/android-ndk-r30-linux.zip"
+          fi
+          if [[ ! -d "$ndk_dir" ]]; then
+            ndk_dir="$(find "$RUNNER_TEMP" -mindepth 1 -maxdepth 1 -type d -name 'android-ndk-*' | head -n 1)"
+          fi
+          test -x "$ndk_dir/toolchains/llvm/prebuilt/linux-x86_64/bin/clang"
+          echo "ANDROID_NDK=$ndk_dir" >> "$GITHUB_ENV"
+
+      - name: Provision Termux sysroot
+        run: tools/denial-termux sysroot --out "$DENIAL_TERMUX_SYSROOT"
+
+      - name: Cross-build Termux compositor
+        run: tools/denial-termux rust --out "$RUNNER_TEMP/rust"
+
+      - name: Verify Rust artifacts
+        run: |
+          set -euo pipefail
+          for binary in deniald denialctl; do
+            path="$RUNNER_TEMP/rust/$binary"
+            test -x "$path"
+            readelf -h "$path" | grep -Eq 'Class:[[:space:]]+ELF64'
+            readelf -h "$path" | grep -Eq 'Machine:[[:space:]]+AArch64'
+            needed="$(readelf -d "$path")"
+            for forbidden in \
+              libc.so.6 \
+              libm.so.6 \
+              libpthread.so.0 \
+              libdl.so.2 \
+              libgcc_s.so.1 \
+              libX11.so \
+              libxcb.so \
+              libxwayland.so; do
+              if grep -Fq "\[$forbidden" <<<"$needed"; then
+                echo "$binary depends on forbidden library $forbidden" >&2
+                exit 1
+              fi
+            done
+            interpreter="$(readelf -l "$path" | sed -n 's/.*Requesting program interpreter: \(.*\)]/\1/p')"
+            if [[ -n "$interpreter" && "$interpreter" != "/system/bin/linker64" ]]; then
+              echo "$binary interpreter is $interpreter, expected /system/bin/linker64" >&2
+              exit 1
+            fi
+            if grep -Faq 'DENIAL_XWAYLAND_PATH' "$path"; then
+              echo "$binary contains Xwayland support but was built without xwayland" >&2
+              exit 1
+            fi
+          done
+
+      - name: Prepare Rust artifact
+        run: |
+          set -euo pipefail
+          artifact="$RUNNER_TEMP/rust-artifact"
+          rm -rf -- "$artifact"
+          mkdir -p -- "$artifact"
+          cp -- "$RUNNER_TEMP/rust/deniald" "$RUNNER_TEMP/rust/denialctl" "$artifact/"
+
+      - name: Upload Rust compositor artifacts
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: termux-rust
+          path: ${{ runner.temp }}/rust-artifact
+          if-no-files-found: error
+          retention-days: 14

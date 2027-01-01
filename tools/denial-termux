@@ -17,6 +17,7 @@ Commands:
   sysroot --out DIR  Populate a Termux aarch64 sysroot in DIR
   engine --out DIR   Build and stage the Denial Flutter engine view and manifest
   verify-engine DIR  Verify the staged target engine, exports and host compiler
+  rust --out DIR     Cross-build deniald and denialctl for aarch64-linux-android
   shell --engine DIR --out DIR
                      Assemble the Dart shell bundle from a staged engine view
   verify-bundle DIR  Verify the staged Dart shell bundle layout and ELFs
@@ -49,6 +50,7 @@ verify_aarch64_bionic_elf() {
   local header
   local needed
   local glibc
+  local gcc_runtime
 
   command -v readelf >/dev/null 2>&1 || die "missing required command: readelf"
   header="$(readelf -h "$file" 2>/dev/null)" \
@@ -62,6 +64,10 @@ verify_aarch64_bionic_elf() {
   if [[ -n "$glibc" ]]; then
     glibc="$(grep -Eo '\[(libc\.so\.6|libm\.so\.6|libpthread\.so\.0|libdl\.so\.2|librt\.so\.1|libresolv\.so\.2)\]' <<<"$glibc" | tr '\n' ' ')"
     die "$label depends on glibc libraries: $file ($glibc)"
+  fi
+  gcc_runtime="$(grep -E '\(NEEDED\).*\[libgcc_s\.so\.1\]' <<<"$needed" || true)"
+  if [[ -n "$gcc_runtime" ]]; then
+    die "$label depends on libgcc_s.so.1: $file"
   fi
 }
 
@@ -150,6 +156,137 @@ verify_bundle_dir() {
   verify_aarch64_bionic_elf "$dir/lib/libapp.so" "bundle libapp.so"
   verify_aarch64_bionic_elf \
     "$dir/lib/libflutter_engine.so" "bundle libflutter_engine.so"
+}
+
+rust_command() {
+  local out=""
+  local sysroot
+  local ndk
+  local toolchain
+  local clang
+  local ar
+  local target_dir
+  local rustflags
+  local previous_rustflags
+  local parent
+  local base
+  local staging
+  local binary
+  local source
+
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --out)
+        [[ $# -ge 2 ]] || die "--out requires DIR"
+        out="$2"
+        shift 2
+        ;;
+      --out=*)
+        out="${1#--out=}"
+        shift
+        ;;
+      -h | --help)
+        usage
+        return 0
+        ;;
+      *)
+        die "unknown rust option: $1"
+        ;;
+    esac
+  done
+  [[ -n "$out" ]] || die "rust requires --out DIR"
+  out="${out%/}"
+  [[ -n "$out" && "$out" != "/" ]] || die "refusing rust output path: $out"
+
+  command -v cargo >/dev/null 2>&1 || die "missing required command: cargo"
+
+  if [[ -n "${DENIAL_TERMUX_SYSROOT:-}" ]]; then
+    sysroot="$DENIAL_TERMUX_SYSROOT"
+    [[ -d "$sysroot/usr/include" ]] \
+      || die "DENIAL_TERMUX_SYSROOT is not a Termux sysroot: $sysroot"
+  else
+    CACHE_ROOT="${DENIAL_TERMUX_CACHE_ROOT:-${XDG_CACHE_HOME:-${HOME:?HOME is required}/.cache}/denial/termux}"
+    sysroot="$CACHE_ROOT/sysroot"
+    if [[ ! -d "$sysroot/usr/include" ]]; then
+      "$TOOL" sysroot --out "$sysroot"
+    fi
+    [[ -d "$sysroot/usr/include" ]] \
+      || die "DENIAL_TERMUX_SYSROOT is not a Termux sysroot: $sysroot"
+  fi
+
+  ndk="${DENIAL_TERMUX_NDK:-${ANDROID_NDK:-${ANDROID_NDK_HOME:-${ANDROID_NDK_ROOT:-}}}}"
+  [[ -n "$ndk" && -d "$ndk" ]] \
+    || die "Android NDK not found; set ANDROID_NDK to NDK r30"
+  toolchain="$ndk/toolchains/llvm/prebuilt/linux-x86_64"
+  [[ -x "$toolchain/bin/clang" && -x "$toolchain/bin/clang++" ]] \
+    || die "Android NDK toolchain is missing clang: $toolchain"
+  clang="$toolchain/bin/aarch64-linux-android26-clang"
+  ar="$toolchain/bin/llvm-ar"
+  [[ -x "$clang" ]] \
+    || die "Android NDK toolchain is missing aarch64-linux-android26-clang: $toolchain"
+  [[ -x "$ar" ]] \
+    || die "Android NDK toolchain is missing llvm-ar: $toolchain"
+
+  [[ -f "$ROOT/compositor/Cargo.toml" ]] \
+    || die "missing compositor workspace: $ROOT/compositor/Cargo.toml"
+
+  if command -v rustup >/dev/null 2>&1; then
+    if ! rustup target list --installed 2>/dev/null | grep -qx aarch64-linux-android; then
+      rustup target add aarch64-linux-android
+    fi
+  fi
+
+  target_dir="${CARGO_TARGET_DIR:-$ROOT/compositor/target}"
+  if [[ "$target_dir" != /* ]]; then
+    target_dir="$ROOT/compositor/$target_dir"
+  fi
+  export CARGO_TARGET_DIR="$target_dir"
+
+  export CC_aarch64_linux_android="$clang"
+  export AR_aarch64_linux_android="$ar"
+  export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$clang"
+  export PKG_CONFIG_ALLOW_CROSS=1
+  export PKG_CONFIG_SYSROOT_DIR="$sysroot"
+  export PKG_CONFIG_LIBDIR="$sysroot/usr/lib/pkgconfig:$sysroot/usr/share/pkgconfig"
+
+  previous_rustflags="${CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS:-}"
+  rustflags="-C link-arg=-L$sysroot/usr/lib -C link-arg=-Wl,-rpath-link,$sysroot/usr/lib"
+  if [[ -n "$previous_rustflags" ]]; then
+    rustflags+=" $previous_rustflags"
+  fi
+  export CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS="$rustflags"
+
+  (
+    cd "$ROOT/compositor"
+    cargo build \
+      --no-default-features \
+      --features flutter \
+      --locked \
+      --release \
+      --target aarch64-linux-android \
+      --bin deniald \
+      --bin denialctl
+  )
+
+  parent="$(dirname -- "$out")"
+  base="$(basename -- "$out")"
+  install -d -m 0755 "$parent"
+  staging="$(mktemp -d -- "$parent/.${base}.XXXXXX")"
+  cleanup_rust_staging() {
+    rm -rf --one-file-system -- "$staging"
+  }
+  trap cleanup_rust_staging EXIT
+
+  for binary in deniald denialctl; do
+    source="$target_dir/aarch64-linux-android/release/$binary"
+    [[ -f "$source" ]] || die "missing built binary: $source"
+    verify_aarch64_bionic_elf "$source" "compositor $binary"
+    install -m 0755 -- "$source" "$staging/$binary"
+  done
+
+  rm -rf --one-file-system -- "$out"
+  mv -- "$staging" "$out"
+  trap - EXIT
 }
 
 prepare_flutter_sdk() {
@@ -967,6 +1104,9 @@ engine)
 verify-engine)
   [[ $# -eq 1 ]] || die "usage: denial-termux verify-engine DIR"
   verify_engine_dir "$1"
+  ;;
+rust)
+  rust_command "$@"
   ;;
 shell)
   shell_command "$@"

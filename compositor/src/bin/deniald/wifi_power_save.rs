@@ -22,6 +22,8 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
 const NET: &str = "/sys/class/net";
+// Linux/Android ABI value; libc omits AT_EACCESS for Android.
+const AT_EACCESS: libc::c_int = 0x200;
 
 pub(super) struct WifiPowerSave {
     net: PathBuf,
@@ -83,7 +85,7 @@ fn writable(path: &Path) -> bool {
         return false;
     };
     // SAFETY: `path` is a valid NUL-terminated string that outlives the call.
-    unsafe { libc::faccessat(libc::AT_FDCWD, path.as_ptr(), libc::W_OK, libc::AT_EACCESS) == 0 }
+    unsafe { libc::faccessat(libc::AT_FDCWD, path.as_ptr(), libc::W_OK, AT_EACCESS) == 0 }
 }
 
 fn write(attribute: &Path, allowed: bool) {

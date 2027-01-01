@@ -778,6 +778,18 @@ impl IoUringPoller {
     }
 }
 
+fn dup3(oldfd: RawFd, newfd: RawFd, flags: libc::c_int) -> io::Result<()> {
+    // SAFETY: both descriptors are valid open descriptors and the kernel reads
+    // only integral arguments. Raw syscall avoids libc's missing Android dup3
+    // binding; Linux exposes the same syscall.
+    let result = unsafe { libc::syscall(libc::SYS_dup3, oldfd, newfd, flags) };
+    if result < 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
 fn migrate_to_multi_issuer(ring_fd: RawFd, state: &mut RingState) -> io::Result<()> {
     let (new_fd, params, _, _, taskrun_flag) = setup_ring(false)?;
     // Unmap existing rings by mapping the new rings first only after dup3,
@@ -789,12 +801,7 @@ fn migrate_to_multi_issuer(ring_fd: RawFd, state: &mut RingState) -> io::Result<
     let old_rings = std::mem::replace(&mut state.rings, new_rings);
     drop(old_rings);
 
-    // SAFETY: `new_fd` and `ring_fd` are both valid open file descriptors;
-    // `dup3` atomically replaces `ring_fd` with the new io_uring file description.
-    let rc = unsafe { libc::dup3(new_fd.as_raw_fd(), ring_fd, libc::O_CLOEXEC) };
-    if rc < 0 {
-        return Err(io::Error::last_os_error());
-    }
+    dup3(new_fd.as_raw_fd(), ring_fd, libc::O_CLOEXEC)?;
     drop(new_fd);
 
     state.cqe_skip = (params.features & IORING_FEAT_CQE_SKIP) != 0;

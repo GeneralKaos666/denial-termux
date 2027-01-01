@@ -3,6 +3,7 @@
 //! DENIAL_UI_CPU_MIN is a Linux utilization value in 0..=1024. Unset, the
 //! mobile shell asks for MOBILE_UI_CPU_MIN and any other preserves the host
 //! policy. This is a runnable-task hint, not a clock floor.
+use super::{SCHED_FLAG_KEEP_PARAMS, SCHED_FLAG_KEEP_POLICY, SCHED_FLAG_UTIL_CLAMP_MIN};
 use std::{io, sync::OnceLock};
 
 #[cfg(test)]
@@ -98,9 +99,8 @@ pub(super) fn request_minimum(tid: libc::pid_t, minimum: u32) -> io::Result<()> 
     // restoring stale RT priority if the overrun guard concurrently demotes us.
     let mut attr: SchedAttr = SchedAttr::default();
     attr.size = std::mem::size_of::<SchedAttr>() as u32;
-    attr.sched_flags = (libc::SCHED_FLAG_KEEP_POLICY
-        | libc::SCHED_FLAG_KEEP_PARAMS
-        | libc::SCHED_FLAG_UTIL_CLAMP_MIN) as u64;
+    attr.sched_flags =
+        (SCHED_FLAG_KEEP_POLICY | SCHED_FLAG_KEEP_PARAMS | SCHED_FLAG_UTIL_CLAMP_MIN) as u64;
     attr.sched_util_min = minimum;
     // RESET_ON_FORK also resets utilization clamps in new workers and apps.
     // SAFETY: tid names one thread (0 for this one); attr is initialized and
@@ -115,6 +115,7 @@ pub(super) fn request_minimum(tid: libc::pid_t, minimum: u32) -> io::Result<()> 
 
 #[cfg(test)]
 mod tests {
+    use super::super::{SCHED_FLAG_RESET_ON_FORK, SCHED_OTHER};
     use super::*;
 
     #[test]
@@ -147,7 +148,7 @@ mod tests {
                 libc::syscall(
                     libc::SYS_sched_setscheduler,
                     0,
-                    libc::SCHED_OTHER | libc::SCHED_RESET_ON_FORK,
+                    SCHED_OTHER | libc::SCHED_RESET_ON_FORK,
                     &parameters,
                 )
             };
@@ -167,7 +168,7 @@ mod tests {
             assert_eq!(after.sched_policy, before.sched_policy);
             assert_eq!(after.sched_priority, before.sched_priority);
             assert_eq!(after.sched_nice, before.sched_nice);
-            assert_ne!(after.sched_flags & libc::SCHED_FLAG_RESET_ON_FORK as u64, 0);
+            assert_ne!(after.sched_flags & SCHED_FLAG_RESET_ON_FORK as u64, 0);
             std::thread::spawn(|| {
                 assert_eq!(attributes().sched_util_min, 0);
                 // An ordinary worker must not acquire a hint without its guard.
@@ -178,7 +179,7 @@ mod tests {
                         libc::syscall(
                             libc::SYS_sched_setscheduler,
                             0,
-                            libc::SCHED_OTHER | libc::SCHED_RESET_ON_FORK,
+                            SCHED_OTHER | libc::SCHED_RESET_ON_FORK,
                             &parameters,
                         )
                     },

@@ -14,6 +14,7 @@
 //! the threads that make its content (frame timeline v4), and passes the
 //! clamps Denial sends back on to them.
 
+use super::SCHED_OTHER;
 use super::hints::{policy, set_clamp};
 use denial_frame_demand::{Clamp, FrameDemand, Sample, Topology, UTIL_MAX};
 use std::cmp::Ordering;
@@ -279,7 +280,7 @@ impl Game {
     pub(super) fn apply_native(&self, clamps: &[Clamp]) {
         for clamp in clamps {
             let tid = clamp.thread as libc::pid_t;
-            if policy(tid) != Some(libc::SCHED_OTHER) {
+            if policy(tid) != Some(SCHED_OTHER) {
                 continue;
             }
             if let Err(error) = set_clamp(tid, Some(clamp.floor), Some(clamp.ceiling), false)

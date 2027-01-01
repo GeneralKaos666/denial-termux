@@ -37,6 +37,10 @@ use super::ShellMotion;
 use super::capacity::SchedAttr;
 use super::game::{Game, Source};
 use super::gpu_floor::GpuFloor;
+use super::{
+    SCHED_FLAG_KEEP_PARAMS, SCHED_FLAG_KEEP_POLICY, SCHED_FLAG_RESET_ON_FORK,
+    SCHED_FLAG_UTIL_CLAMP_MAX, SCHED_FLAG_UTIL_CLAMP_MIN, SCHED_OTHER,
+};
 use denial_core::cpu_affinity::{self, CpuSet, Groups, Pid, sched_getaffinity, sched_setaffinity};
 use denial_frame_demand::Clamp;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
@@ -928,7 +932,7 @@ impl Worker {
             // its realtime clamp default allows. An explicit floor would
             // replace that default, so leave it to the platform policy.
             if let Some(current) = get_attr(tid)
-                && current.sched_policy as libc::c_int == libc::SCHED_OTHER
+                && current.sched_policy as libc::c_int == SCHED_OTHER
             {
                 let result = set_clamp_with_attr(tid, &current, Some(floor), None, true);
                 self.report(result, tid, "compositor frame thread");
@@ -963,7 +967,7 @@ impl Worker {
                 exited = true;
                 continue;
             };
-            if current.sched_policy as libc::c_int != libc::SCHED_OTHER {
+            if current.sched_policy as libc::c_int != SCHED_OTHER {
                 continue;
             }
             let result = set_clamp_with_attr(tid, &current, Some(floor), None, true);
@@ -1036,10 +1040,7 @@ impl Worker {
             for tid in thread_ids(pid) {
                 let Some(attr) = get_attr(tid) else { continue };
                 let policy = attr.sched_policy as libc::c_int;
-                if !matches!(
-                    policy,
-                    libc::SCHED_OTHER | libc::SCHED_BATCH | libc::SCHED_IDLE
-                ) {
+                if !matches!(policy, SCHED_OTHER | libc::SCHED_BATCH | libc::SCHED_IDLE) {
                     continue;
                 }
                 if maximum < UTIL_MAX {
@@ -1495,8 +1496,8 @@ fn set_clamp_with_attr(
     reset_on_fork: bool,
 ) -> io::Result<()> {
     let policy = current.sched_policy as libc::c_int;
-    let already_reset = current.sched_flags & libc::SCHED_FLAG_RESET_ON_FORK as u64 != 0;
-    let reset_policy = (reset_on_fork && !already_reset && policy == libc::SCHED_OTHER)
+    let already_reset = current.sched_flags & SCHED_FLAG_RESET_ON_FORK as u64 != 0;
+    let reset_policy = (reset_on_fork && !already_reset && policy == SCHED_OTHER)
         .then_some(current.sched_policy);
     apply_clamp(tid, minimum, maximum, reset_policy)
 }
@@ -1511,22 +1512,22 @@ fn apply_clamp(
         size: std::mem::size_of::<SchedAttr>() as u32,
         ..SchedAttr::default()
     };
-    let mut flags = libc::SCHED_FLAG_KEEP_PARAMS as u64;
+    let mut flags = SCHED_FLAG_KEEP_PARAMS as u64;
     if let Some(policy) = reset_policy {
         // Setting RESET_ON_FORK needs an explicit policy. KEEP_PARAMS still
         // keeps the thread's nice value, read at the time of the call.
         attr.sched_policy = policy;
-        flags |= libc::SCHED_FLAG_RESET_ON_FORK as u64;
+        flags |= SCHED_FLAG_RESET_ON_FORK as u64;
     } else {
         // KEEP_POLICY also keeps the current reset-on-fork state.
-        flags |= libc::SCHED_FLAG_KEEP_POLICY as u64;
+        flags |= SCHED_FLAG_KEEP_POLICY as u64;
     }
     if let Some(minimum) = minimum {
-        flags |= libc::SCHED_FLAG_UTIL_CLAMP_MIN as u64;
+        flags |= SCHED_FLAG_UTIL_CLAMP_MIN as u64;
         attr.sched_util_min = minimum.min(UTIL_MAX);
     }
     if let Some(maximum) = maximum {
-        flags |= libc::SCHED_FLAG_UTIL_CLAMP_MAX as u64;
+        flags |= SCHED_FLAG_UTIL_CLAMP_MAX as u64;
         attr.sched_util_max = maximum.min(UTIL_MAX);
     }
     attr.sched_flags = flags;
@@ -2074,8 +2075,8 @@ mod tests {
         assert_eq!(after.sched_util_min, 600);
         assert_eq!(after.sched_policy, before.sched_policy);
         assert_eq!(after.sched_nice, before.sched_nice);
-        let reset_on_fork = libc::SCHED_FLAG_RESET_ON_FORK as u64;
-        if before.sched_policy == libc::SCHED_OTHER as u32 {
+        let reset_on_fork = SCHED_FLAG_RESET_ON_FORK as u64;
+        if before.sched_policy == SCHED_OTHER as u32 {
             assert_ne!(after.sched_flags & reset_on_fork, 0);
             // A thread created by the floored thread starts without the floor.
             spawn_sender.send(true).unwrap();
@@ -2109,7 +2110,7 @@ mod tests {
     fn refocusing_a_demoted_app_while_boosting_raises_its_floor_above_the_old_cap() {
         let app = App::start();
         let before = get_attr(app.root.pid).unwrap();
-        if before.sched_policy != libc::SCHED_OTHER as u32 {
+        if before.sched_policy != SCHED_OTHER as u32 {
             return;
         }
         match set_clamp(app.root.pid, Some(0), Some(364), false) {

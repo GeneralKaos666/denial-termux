@@ -65,6 +65,10 @@ const PRIORITY_GUARD_INTERVALS: [Duration; 4] = [
 /// guard checks a thread until it is this old and never again after.
 const THREAD_SETTLE_AGE: Duration = Duration::from_secs(1);
 
+// Linux kernel ABI scheduling constants; libc omits several of them for Android.
+const SCHED_OTHER: libc::c_int = 0;
+const RLIMIT_RTTIME: libc::c_int = 15;
+
 struct OutputsVisibilityState {
     visible: bool,
     wake_epoch: u64,
@@ -942,7 +946,7 @@ fn contain_thread_priority(tid: libc::pid_t) -> bool {
     let scheduler_demoted = !realtime
         || set_scheduler(
             tid,
-            normal_policy_preserving_reset(policy.unwrap_or(libc::SCHED_OTHER)),
+            normal_policy_preserving_reset(policy.unwrap_or(SCHED_OTHER)),
             0,
         )
         .is_ok();
@@ -979,7 +983,7 @@ fn is_realtime_policy(policy: libc::c_int) -> bool {
 }
 
 fn normal_policy_preserving_reset(policy: libc::c_int) -> libc::c_int {
-    libc::SCHED_OTHER | (policy & libc::SCHED_RESET_ON_FORK)
+    SCHED_OTHER | (policy & libc::SCHED_RESET_ON_FORK)
 }
 
 fn flutter_realtime_role(priority: sys::FlutterThreadPriority) -> Option<PriorityRole> {
@@ -998,9 +1002,9 @@ fn flutter_realtime_role(priority: sys::FlutterThreadPriority) -> Option<Priorit
 /// when deniald itself inherited a negative nice level.
 pub fn reset_application_scheduling() -> io::Result<()> {
     placement::restore_application()?;
-    set_scheduler(0, libc::SCHED_OTHER, 0)?;
+    set_scheduler(0, SCHED_OTHER, 0)?;
     let policy = scheduler_policy(0)?;
-    if policy & !libc::SCHED_RESET_ON_FORK != libc::SCHED_OTHER {
+    if policy & !libc::SCHED_RESET_ON_FORK != SCHED_OTHER {
         return Err(io::Error::from_raw_os_error(libc::EPERM));
     }
 
@@ -1038,7 +1042,7 @@ fn promote_current_thread(role: PriorityRole) -> Result<Promotion, String> {
                     });
                 }
                 Ok(()) => {
-                    let _ = set_scheduler(tid, libc::SCHED_OTHER | libc::SCHED_RESET_ON_FORK, 0);
+                    let _ = set_scheduler(tid, SCHED_OTHER | libc::SCHED_RESET_ON_FORK, 0);
                     Some("the realtime overrun guard raced with promotion".to_owned())
                 }
                 Err(error) => Some(error.to_string()),
@@ -1389,7 +1393,7 @@ fn set_nice_raw(tid: libc::pid_t, nice: libc::c_int) -> bool {
 fn current_rt_time_limit() -> io::Result<libc::rlimit> {
     let mut limit = std::mem::MaybeUninit::<libc::rlimit>::uninit();
     // SAFETY: getrlimit initializes the complete output structure on success.
-    if unsafe { libc::getrlimit(libc::RLIMIT_RTTIME, limit.as_mut_ptr()) } != 0 {
+    if unsafe { libc::getrlimit(RLIMIT_RTTIME as _, limit.as_mut_ptr()) } != 0 {
         return Err(io::Error::last_os_error());
     }
     // SAFETY: the successful getrlimit call initialized `limit`.
@@ -1416,7 +1420,7 @@ fn set_rt_time_limit(limit: RealtimeLimit) -> io::Result<()> {
         rlim_max: limit.hard,
     };
     // SAFETY: `limit` is a valid immutable rlimit structure.
-    if unsafe { libc::setrlimit(libc::RLIMIT_RTTIME, &limit) } == 0 {
+    if unsafe { libc::setrlimit(RLIMIT_RTTIME as _, &limit) } == 0 {
         Ok(())
     } else {
         Err(io::Error::last_os_error())

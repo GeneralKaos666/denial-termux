@@ -60,6 +60,9 @@ type FenceStepSample = (u64, [(u64, u64); 9]);
 
 static PRIORITY_FAILURES: AtomicI32 = AtomicI32::new(0);
 
+// Linux kernel ABI value; libc omits SCHED_OTHER for Android.
+const SCHED_OTHER: libc::c_int = 0;
+
 fn scheduler_parameters(priority: libc::c_int) -> libc::sched_param {
     // SAFETY: sched_param is plain old data. Zero initializes musl's extended
     // fields while preserving the single-field semantics used by glibc.
@@ -74,7 +77,7 @@ unsafe extern "C" fn set_worker_thread_priority(priority: sys::FlutterThreadPrio
             (libc::SCHED_RR | libc::SCHED_RESET_ON_FORK, 1)
         }
         sys::FlutterThreadPriority_kBackground | sys::FlutterThreadPriority_kNormal => {
-            (libc::SCHED_OTHER | libc::SCHED_RESET_ON_FORK, 0)
+            (SCHED_OTHER | libc::SCHED_RESET_ON_FORK, 0)
         }
         _ => return,
     };
