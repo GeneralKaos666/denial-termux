@@ -310,10 +310,10 @@ rust_command() {
   toolchain="$ndk/toolchains/llvm/prebuilt/linux-x86_64"
   [[ -x "$toolchain/bin/clang" && -x "$toolchain/bin/clang++" ]] \
     || die "Android NDK toolchain is missing clang: $toolchain"
-  clang="$toolchain/bin/aarch64-linux-android26-clang"
+  clang="$toolchain/bin/aarch64-linux-android29-clang"
   ar="$toolchain/bin/llvm-ar"
   [[ -x "$clang" ]] \
-    || die "Android NDK toolchain is missing aarch64-linux-android26-clang: $toolchain"
+    || die "Android NDK toolchain is missing aarch64-linux-android29-clang: $toolchain"
   [[ -x "$ar" ]] \
     || die "Android NDK toolchain is missing llvm-ar: $toolchain"
 
@@ -459,13 +459,13 @@ settings_command() {
   toolchain="$ndk/toolchains/llvm/prebuilt/linux-x86_64"
   [[ -x "$toolchain/bin/clang" && -x "$toolchain/bin/clang++" ]] \
     || die "Android NDK toolchain is missing clang: $toolchain"
-  clang="$toolchain/bin/aarch64-linux-android26-clang"
-  clangxx="$toolchain/bin/aarch64-linux-android26-clang++"
+  clang="$toolchain/bin/aarch64-linux-android29-clang"
+  clangxx="$toolchain/bin/aarch64-linux-android29-clang++"
   ar="$toolchain/bin/llvm-ar"
   [[ -x "$clang" ]] \
-    || die "Android NDK toolchain is missing aarch64-linux-android26-clang: $toolchain"
+    || die "Android NDK toolchain is missing aarch64-linux-android29-clang: $toolchain"
   [[ -x "$clangxx" ]] \
-    || die "Android NDK toolchain is missing aarch64-linux-android26-clang++: $toolchain"
+    || die "Android NDK toolchain is missing aarch64-linux-android29-clang++: $toolchain"
   [[ -x "$ar" ]] \
     || die "Android NDK toolchain is missing llvm-ar: $toolchain"
 
@@ -1284,6 +1284,11 @@ build_engine_entry() {
   base_path="$checkout_depot/.cipd_bin:$checkout_depot:$PATH"
   install -d -m 0755 "$vpython_root"
   jobs="${DENIAL_TERMUX_JOBS:-$(nproc)}"
+
+  if [[ -f "$source_root/build/linux/sysroot_scripts/install-sysroot.py" ]]; then
+    PATH="$base_path" DEPOT_TOOLS_UPDATE=0 VPYTHON_VIRTUALENV_ROOT="$vpython_root" \
+      python3 "$source_root/build/linux/sysroot_scripts/install-sysroot.py" --arch=x64
+  fi
 
   local -a host_gn=(
     --runtime-mode=release

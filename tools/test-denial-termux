@@ -787,8 +787,8 @@ class DenialTermuxTest(unittest.TestCase):
             "clang",
             "clang++",
             "llvm-ar",
-            "aarch64-linux-android26-clang",
-            "aarch64-linux-android26-clang++",
+            "aarch64-linux-android29-clang",
+            "aarch64-linux-android29-clang++",
         ):
             path = bin_dir / name
             path.write_text("#!/bin/sh\nexit 0\n")
@@ -923,14 +923,14 @@ class DenialTermuxTest(unittest.TestCase):
             if line.startswith("ENV ")
         }
         self.assertEqual(
-            env["CC_aarch64_linux_android"], str(toolchain_bin / "aarch64-linux-android26-clang")
+            env["CC_aarch64_linux_android"], str(toolchain_bin / "aarch64-linux-android29-clang")
         )
         self.assertEqual(
             env["AR_aarch64_linux_android"], str(toolchain_bin / "llvm-ar")
         )
         self.assertEqual(
             env["CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER"],
-            str(toolchain_bin / "aarch64-linux-android26-clang"),
+            str(toolchain_bin / "aarch64-linux-android29-clang"),
         )
         self.assertEqual(env["PKG_CONFIG_ALLOW_CROSS"], "1")
         self.assertEqual(env["PKG_CONFIG_SYSROOT_DIR"], str(sysroot))
@@ -1444,18 +1444,18 @@ class DenialTermuxTest(unittest.TestCase):
         }
         self.assertEqual(
             env["CC_aarch64_linux_android"],
-            str(toolchain_bin / "aarch64-linux-android26-clang"),
+            str(toolchain_bin / "aarch64-linux-android29-clang"),
         )
         self.assertEqual(
             env["CXX_aarch64_linux_android"],
-            str(toolchain_bin / "aarch64-linux-android26-clang++"),
+            str(toolchain_bin / "aarch64-linux-android29-clang++"),
         )
         self.assertEqual(
             env["AR_aarch64_linux_android"], str(toolchain_bin / "llvm-ar")
         )
         self.assertEqual(
             env["CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER"],
-            str(toolchain_bin / "aarch64-linux-android26-clang"),
+            str(toolchain_bin / "aarch64-linux-android29-clang"),
         )
         self.assertEqual(env["PKG_CONFIG_ALLOW_CROSS"], "1")
         self.assertEqual(env["PKG_CONFIG_SYSROOT_DIR"], str(sysroot))
