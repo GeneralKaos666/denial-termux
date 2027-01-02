@@ -484,11 +484,12 @@ impl WaylandFrontend {
                     })
                     .unwrap_or(record.geometry)
             } else {
-                migrate_window_geometry(
+                let migrated = migrate_window_geometry(
                     record.geometry,
                     &old_output_geometries,
                     &new_output_geometries,
-                )
+                );
+                self.fit_client_sized_window_geometry(&record.window, migrated)
             };
             // A replacement global can leave fullscreen state referring to
             // the retired wl_output even when logical geometry is unchanged.
@@ -565,6 +566,9 @@ impl WaylandFrontend {
             // arrange that model inside the new work areas.
             self.arrange_layout_windows();
         }
+        // Shell maximized and snapped windows follow the new work area too;
+        // their client protocol state does not carry the maximize flag.
+        self.replace_shell_placed_windows();
         self.space.refresh();
         self.refresh_image_copy_constraints();
         self.fail_outdated_image_copies();
@@ -751,6 +755,37 @@ pub(super) fn clamp_window_geometry(
     )
 }
 
+/// Fits a client-sized window's content within `bounds` where the client's own
+/// minimum size leaves room. The compositor sends the result through the normal
+/// configure handshake; this is not a silent placement-time resize.
+pub(super) fn fit_window_size(
+    committed: Size<i32, Logical>,
+    bounds: Size<i32, Logical>,
+    minimum: Size<i32, Logical>,
+) -> Size<i32, Logical> {
+    let side = |current: i32, bound: i32, minimum: i32| {
+        if bound > 0 && current > bound && minimum <= bound {
+            bound.max(1)
+        } else {
+            current
+        }
+    };
+    Size::from((
+        side(committed.w, bounds.w, minimum.w),
+        side(committed.h, bounds.h, minimum.h),
+    ))
+}
+
+pub(super) fn fit_window_geometry(
+    geometry: Rectangle<i32, Logical>,
+    bounds: Size<i32, Logical>,
+    minimum: Size<i32, Logical>,
+    output: Rectangle<i32, Logical>,
+) -> Rectangle<i32, Logical> {
+    let size = fit_window_size(geometry.size, bounds, minimum);
+    clamp_window_geometry(Rectangle::new(geometry.loc, size), output)
+}
+
 /// Centers a client-sized transient over its parent and keeps its origin on
 /// the parent's output.
 ///
@@ -912,6 +947,50 @@ mod tests {
         assert_eq!(
             centered_transient_geometry((2200, 1200).into(), parent, output),
             Rectangle::new((100, 200).into(), (2200, 1200).into()),
+        );
+    }
+
+    #[test]
+    fn fit_window_size_caps_oversized_axes_that_can_fit() {
+        let bounds = Size::from((466, 973));
+        assert_eq!(
+            fit_window_size((698, 499).into(), bounds, (7, 13).into()),
+            Size::from((466, 499))
+        );
+        assert_eq!(
+            fit_window_size((900, 648).into(), bounds, (0, 0).into()),
+            Size::from((466, 648))
+        );
+        assert_eq!(
+            fit_window_size((900, 1200).into(), bounds, (0, 0).into()),
+            Size::from((466, 973))
+        );
+        assert_eq!(
+            fit_window_size((400, 600).into(), bounds, (0, 0).into()),
+            Size::from((400, 600))
+        );
+    }
+
+    #[test]
+    fn fit_window_size_keeps_axes_whose_minimum_cannot_fit() {
+        let bounds = Size::from((466, 973));
+        assert_eq!(
+            fit_window_size((900, 1200).into(), bounds, (600, 0).into()),
+            Size::from((900, 973))
+        );
+        assert_eq!(
+            fit_window_size((900, 1200).into(), bounds, (0, 1200).into()),
+            Size::from((466, 1200))
+        );
+    }
+
+    #[test]
+    fn fit_window_geometry_keeps_fitted_rect_in_output() {
+        let output = Rectangle::new((0, 0).into(), (486, 1075).into());
+        let geometry = Rectangle::new((700, 400).into(), (900, 648).into());
+        assert_eq!(
+            fit_window_geometry(geometry, (466, 973).into(), (0, 0).into(), output),
+            Rectangle::new((20, 400).into(), (466, 648).into()),
         );
     }
 

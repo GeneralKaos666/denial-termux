@@ -934,6 +934,29 @@ impl WaylandFrontend {
         Some((restored, target))
     }
 
+    pub(super) fn initialize_client_sized_window_placement(
+        &mut self,
+        window: &Window,
+        requested_location: Point<i32, Logical>,
+        output_id: OutputId,
+    ) {
+        let Some(root) = self.window_root_surface(window) else {
+            return;
+        };
+        let Some(record) = self.ensure_window_record_for_surface(&root.id()) else {
+            return;
+        };
+        if record.pending_client_sized_placement.is_some() {
+            return;
+        }
+        record.pending_client_sized_placement = Some(PendingClientSizedPlacement {
+            requested_location,
+            output_id,
+            position: None,
+            margin: 0,
+        });
+    }
+
     pub(super) fn defer_client_sized_window_placement(&mut self, window: &Window) -> bool {
         let Some(root) = self.window_root_surface(window) else {
             return false;
@@ -969,19 +992,40 @@ impl WaylandFrontend {
         let pending = self
             .window_record_for_surface(&object_id)?
             .pending_client_sized_placement?;
+        if !self.window_participates_in_client_sized_placement(window) {
+            self.window_record_for_surface_mut(&object_id)?
+                .pending_client_sized_placement = None;
+            return None;
+        }
         let committed = window.geometry();
         if committed.size.w <= 0 || committed.size.h <= 0 {
             return None;
         }
-        let output = self
+        let output_index = self
             .outputs
             .iter()
-            .find(|output| output.id == pending.output_id);
+            .position(|output| output.id == pending.output_id);
+        let output = output_index.map(|index| &self.outputs[index]);
         let output_geometry = output
             .map(|output| output.logical_geometry)
             .or_else(|| self.fallback_output_geometry())?;
+        let fitted_size = if self.window_can_fit_content_bounds(window) {
+            let bounds = output_index.map(|index| {
+                self.window_content_bounds_size(window, index)
+                    .unwrap_or(committed.size)
+            });
+            bounds.map_or(committed.size, |bounds| {
+                let minimum = ManagedWindow::new(window)
+                    .map(|managed| managed.facts().minimum_size)
+                    .unwrap_or_default();
+                fit_window_size(committed.size, bounds, minimum)
+            })
+        } else {
+            committed.size
+        };
+        let resized = fitted_size != committed.size;
         let target = clamp_window_geometry(
-            Rectangle::new(pending.requested_location, committed.size),
+            Rectangle::new(pending.requested_location, fitted_size),
             output_geometry,
         );
         let target = pending.position.map_or(target, |position| {
@@ -989,22 +1033,37 @@ impl WaylandFrontend {
                 self.maximize_work_area(output.map(|output| &output.output), output_geometry);
             let area = super::window_rules::inset_area(area, pending.margin);
             clamp_window_geometry(
-                super::window_rules::aligned(committed.size, area, position),
+                super::window_rules::aligned(fitted_size, area, position),
                 output_geometry,
             )
         });
-        self.space.relocate_element(window, target.loc);
-        self.update_window_output_membership(window);
+        if resized {
+            self.set_window_geometry_target_with_authority(
+                window,
+                target,
+                WindowGeometryAuthority::Pending,
+            );
+            if let Some(managed) = ManagedWindow::new(window) {
+                managed.prepare_shell_geometry(target);
+            }
+        } else {
+            self.space.relocate_element(window, target.loc);
+            self.update_window_output_membership(window);
+        }
         if self.window_is_pinned(window) {
             self.raise_window(window, false);
         }
-        self.window_record_for_surface_mut(&object_id)?
-            .pending_client_sized_placement = None;
+        let record = self.window_record_for_surface_mut(&object_id)?;
+        record.pending_client_sized_placement = None;
+        record.restored_position = true;
         info!(
             x = target.loc.x,
             y = target.loc.y,
             width = target.size.w,
             height = target.size.h,
+            committed_width = committed.size.w,
+            committed_height = committed.size.h,
+            resized,
             "placed client-sized Wayland window"
         );
         Some(target)
@@ -1017,7 +1076,7 @@ impl WaylandFrontend {
     pub(super) fn reconcile_initial_auxiliary_toplevel_placement(
         &mut self,
         window: &Window,
-    ) -> Option<Rectangle<i32, Logical>> {
+    ) -> Option<(Rectangle<i32, Logical>, bool)> {
         let root = self.window_root_surface(window)?;
         let object_id = root.id();
         let pending = self
@@ -1047,37 +1106,68 @@ impl WaylandFrontend {
                 has_same_app_sibling,
                 self.window_is_layout_managed(window),
             );
-        self.window_record_for_surface_mut(&object_id)?
-            .pending_auxiliary_toplevel_placement = None;
+        {
+            let record = self.window_record_for_surface_mut(&object_id)?;
+            record.pending_auxiliary_toplevel_placement = None;
+            record.pending_client_sized_placement = None;
+        }
         if !should_place {
             return None;
         }
 
-        let output_geometry = self
+        let output_index = self
             .outputs
             .iter()
-            .find(|output| output.id == pending.output_id)
-            .map(|output| output.logical_geometry)
+            .position(|output| output.id == pending.output_id);
+        let output_geometry = output_index
+            .map(|index| self.outputs[index].logical_geometry)
             .or_else(|| self.fallback_output_geometry())?;
+        let fitted_size = if center_welcome && self.window_can_fit_content_bounds(window) {
+            output_index
+                .and_then(|index| self.window_content_bounds_size(window, index))
+                .map_or(committed.size, |bounds| {
+                    let minimum = ManagedWindow::new(window)
+                        .map(|managed| managed.facts().minimum_size)
+                        .unwrap_or_default();
+                    fit_window_size(committed.size, bounds, minimum)
+                })
+        } else {
+            committed.size
+        };
+        let resized = fitted_size != committed.size;
         let target = if center_welcome {
-            centered_transient_geometry(committed.size, output_geometry, output_geometry)
+            centered_transient_geometry(fitted_size, output_geometry, output_geometry)
         } else {
             clamp_window_geometry(
                 Rectangle::new(pending.pointer_location, committed.size),
                 output_geometry,
             )
         };
-        self.space.relocate_element(window, target.loc);
-        self.update_window_output_membership(window);
+        if resized {
+            self.set_window_geometry_target_with_authority(
+                window,
+                target,
+                WindowGeometryAuthority::Pending,
+            );
+            if let Some(managed) = ManagedWindow::new(window) {
+                managed.prepare_shell_geometry(target);
+            }
+        } else {
+            self.space.relocate_element(window, target.loc);
+            self.update_window_output_membership(window);
+        }
         info!(
             x = target.loc.x,
             y = target.loc.y,
             width = target.size.w,
             height = target.size.h,
+            committed_width = committed.size.w,
+            committed_height = committed.size.h,
             center_welcome,
+            resized,
             "placed initial floating Wayland toplevel"
         );
-        Some(target)
+        Some((target, resized))
     }
 
     pub(super) fn remember_window_geometry(
@@ -1144,6 +1234,95 @@ impl WaylandFrontend {
             .unwrap_or_else(|| window.bbox())
     }
 
+    /// The largest content rectangle a window may occupy on one output. Mobile
+    /// windows are explicitly configured by the phone shell; desktop stacking
+    /// windows share the maximized work area minus their shell frame.
+    fn window_content_bounds_size(
+        &self,
+        window: &Window,
+        output_index: usize,
+    ) -> Option<Size<i32, Logical>> {
+        let output = self.outputs.get(output_index)?;
+        if let Some(mobile) = self.mobile_window_geometry(window) {
+            return Some(mobile.size);
+        }
+        let work_area = self.maximize_work_area(Some(&output.output), output.logical_geometry);
+        let frame = self.frame_at(window, output.logical_geometry, false);
+        Some(super::window_management::shell_content_geometry(work_area, frame).size)
+    }
+
+    fn window_can_fit_content_bounds(&self, window: &Window) -> bool {
+        !self.window_on_phone(window)
+            && !self.window_is_layout_managed(window)
+            && !self.window_has_transient_parent(window)
+            && !self.window_is_picture_in_picture(window)
+            && self.window_shell_presentation(window).is_none()
+            && !self.window_geometry_locked(window)
+    }
+
+    pub(super) fn fit_client_sized_window_geometry(
+        &self,
+        window: &Window,
+        geometry: Rectangle<i32, Logical>,
+    ) -> Rectangle<i32, Logical> {
+        if !self.window_can_fit_content_bounds(window) {
+            return geometry;
+        }
+        let Some(output_index) = self.output_index_for_geometry(geometry) else {
+            return geometry;
+        };
+        let Some(bounds) = self.window_content_bounds_size(window, output_index) else {
+            return geometry;
+        };
+        let output = self.outputs[output_index].logical_geometry;
+        let minimum = ManagedWindow::new(window)
+            .map(|managed| managed.facts().minimum_size)
+            .unwrap_or_default();
+        fit_window_geometry(geometry, bounds, minimum, output)
+    }
+
+    /// Whether the initial auxiliary placement owns this window instead of the
+    /// ordinary client-sized placement. This mirrors
+    /// `reconcile_initial_auxiliary_toplevel_placement` so a window never gets
+    /// both placements in one commit.
+    fn window_defers_to_auxiliary_placement(&self, window: &Window) -> bool {
+        let Some(root) = self.window_root_surface(window) else {
+            return false;
+        };
+        let Some(record) = self.window_record_for_surface(&root.id()) else {
+            return false;
+        };
+        if record.pending_auxiliary_toplevel_placement.is_none() {
+            return false;
+        }
+        let has_same_app_sibling = self
+            .window_identity(window)
+            .is_some_and(|identity| self.window_has_same_identity_sibling(window, &identity));
+        let center_welcome = self.window_identity(window).is_some_and(|identity| {
+            super::super::welcome::centers_on_open(
+                identity.app_id(),
+                self.window_layout_manages_geometry(),
+                self.window_has_transient_parent(window),
+            )
+        });
+        let center_welcome = center_welcome && !self.window_on_phone(window);
+        let center_welcome = center_welcome || super::own_dialogs::from_dialog(&root);
+        center_welcome
+            || should_place_auxiliary_toplevel_at_pointer(
+                self.window_has_transient_parent(window),
+                has_same_app_sibling,
+                self.window_is_layout_managed(window),
+            )
+    }
+
+    fn window_participates_in_client_sized_placement(&self, window: &Window) -> bool {
+        !self.window_on_phone(window)
+            && !self.window_is_layout_managed(window)
+            && !self.window_has_transient_parent(window)
+            && !self.window_geometry_locked(window)
+            && !self.window_defers_to_auxiliary_placement(window)
+    }
+
     pub(super) fn update_window_output_membership(&mut self, window: &Window) {
         {
             let location = self
@@ -1160,18 +1339,8 @@ impl WaylandFrontend {
         }
         let output_index = self.output_index_for_geometry(self.window_geometry_target(window));
         let output = output_index.map(|index| self.outputs[index].id);
-        let toplevel_bounds = output_index.map(|index| {
-            let output = &self.outputs[index];
-            {
-                if let Some(mobile) = self.mobile_window_geometry(window) {
-                    return mobile.size;
-                }
-                let work_area =
-                    self.maximize_work_area(Some(&output.output), output.logical_geometry);
-                super::window_management::shell_content_geometry(work_area, self.frame_for(window))
-                    .size
-            }
-        });
+        let toplevel_bounds =
+            output_index.and_then(|index| self.window_content_bounds_size(window, index));
         let output_scale = output_index
             .map(|index| {
                 self.outputs[index]

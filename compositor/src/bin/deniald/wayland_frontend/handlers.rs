@@ -1758,14 +1758,18 @@ impl CompositorHandler for RuntimeState {
                 WindowPlacementChange::Resize,
             );
         }
-        if let Some((window, target)) = auxiliary_toplevel_state {
+        if let Some((window, (target, resized))) = auxiliary_toplevel_state {
             queue_client_window_placement_for_monitor(
                 self,
                 &window,
                 target,
                 target,
                 WindowPlacementPhase::End,
-                WindowPlacementChange::Move,
+                if resized {
+                    WindowPlacementChange::Resize
+                } else {
+                    WindowPlacementChange::Move
+                },
             );
         }
         if layer_geometry_changed || widget_metadata_changed {
@@ -2236,11 +2240,15 @@ impl XdgShellHandler for RuntimeState {
             }
             let offset = frontend.next_window_offset;
             frontend.next_window_offset = (frontend.next_window_offset + 48).min(384);
-            let output_geometry = frontend.new_window_output_geometry();
+            let initial_output = frontend.new_window_output();
+            let output_geometry = initial_output.map(|(_, geometry)| geometry);
             let location = initial_toplevel_location(output_geometry, offset);
             frontend
                 .space
                 .map_element(window.clone(), location, !lock_camera);
+            if let Some((output_id, _)) = initial_output {
+                frontend.initialize_client_sized_window_placement(&window, location, output_id);
+            }
             frontend.update_window_output_membership(&window);
             frontend.remember_layout_insertion_anchor(&window);
             if own_dialog && let Some(window_id) = frontend.surface_id(&focus) {

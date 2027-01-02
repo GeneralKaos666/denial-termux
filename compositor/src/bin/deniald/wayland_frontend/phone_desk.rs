@@ -118,7 +118,7 @@ impl WaylandFrontend {
     /// Where a new window opens: on the output the user last pressed, so an
     /// app launched from the phone opens there and one launched from a desk
     /// opens on that desk.
-    pub(super) fn new_window_output_geometry(&self) -> Option<Rectangle<i32, Logical>> {
+    pub(super) fn new_window_output(&self) -> Option<(OutputId, Rectangle<i32, Logical>)> {
         if self.phone_with_desk()
             && let Some(output) = self.last_press_output.and_then(|id| {
                 self.outputs
@@ -126,9 +126,10 @@ impl WaylandFrontend {
                     .find(|output| output.id == id && self.input_deck_output != Some(output.id))
             })
         {
-            return Some(output.logical_geometry);
+            return Some((output.id, output.logical_geometry));
         }
-        self.fallback_output_geometry()
+        self.fallback_output()
+            .map(|output| (output.id, output.logical_geometry))
     }
 
     /// Remembers the output under a touch down or button press.

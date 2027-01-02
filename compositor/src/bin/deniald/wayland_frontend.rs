@@ -306,7 +306,7 @@ pub(crate) use shell_drop::{
 pub(super) use topology::saturating_point_add;
 use topology::{
     centered_transient_geometry, choose_popup_output, clamp_window_geometry, configure_output,
-    output_logical_bounds, saturating_point_sub,
+    fit_window_geometry, fit_window_size, output_logical_bounds, saturating_point_sub,
 };
 pub(super) use window_management::ShellFrame;
 use window_management::{ShellFrames, shell_content_geometry};
