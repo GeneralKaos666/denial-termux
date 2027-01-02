@@ -1121,7 +1121,7 @@ impl WaylandFrontend {
         let output_geometry = output_index
             .map(|index| self.outputs[index].logical_geometry)
             .or_else(|| self.fallback_output_geometry())?;
-        let fitted_size = if center_welcome && self.window_can_fit_content_bounds(window) {
+        let fitted_size = if self.window_can_fit_content_bounds(window) {
             output_index
                 .and_then(|index| self.window_content_bounds_size(window, index))
                 .map_or(committed.size, |bounds| {
@@ -1138,7 +1138,7 @@ impl WaylandFrontend {
             centered_transient_geometry(fitted_size, output_geometry, output_geometry)
         } else {
             clamp_window_geometry(
-                Rectangle::new(pending.pointer_location, committed.size),
+                Rectangle::new(pending.pointer_location, fitted_size),
                 output_geometry,
             )
         };
