@@ -484,12 +484,12 @@ impl WaylandFrontend {
                     })
                     .unwrap_or(record.geometry)
             } else {
-                let migrated = migrate_window_geometry(
+                let (migrated, destination) = migrate_window_geometry_to(
                     record.geometry,
                     &old_output_geometries,
                     &new_output_geometries,
                 );
-                self.fit_client_sized_window_geometry(&record.window, migrated)
+                self.fit_client_sized_window_geometry(&record.window, migrated, destination)
             };
             // A replacement global can leave fullscreen state referring to
             // the retired wl_output even when logical geometry is unchanged.
@@ -818,6 +818,14 @@ pub(super) fn migrate_window_geometry(
     old_outputs: &[(OutputId, Rectangle<i32, Logical>)],
     new_outputs: &[(OutputId, Rectangle<i32, Logical>)],
 ) -> Rectangle<i32, Logical> {
+    migrate_window_geometry_to(geometry, old_outputs, new_outputs).0
+}
+
+fn migrate_window_geometry_to(
+    geometry: Rectangle<i32, Logical>,
+    old_outputs: &[(OutputId, Rectangle<i32, Logical>)],
+    new_outputs: &[(OutputId, Rectangle<i32, Logical>)],
+) -> (Rectangle<i32, Logical>, Option<OutputId>) {
     let old_output = choose_output_geometry(old_outputs, geometry);
     let destination = old_output
         .and_then(|(old_id, _)| {
@@ -827,8 +835,8 @@ pub(super) fn migrate_window_geometry(
                 .find(|(new_id, _)| *new_id == old_id)
         })
         .or_else(|| choose_output_geometry(new_outputs, geometry));
-    let Some((_, destination)) = destination else {
-        return geometry;
+    let Some((destination_id, destination)) = destination else {
+        return (geometry, None);
     };
     let migrated = if let Some((_, old_output)) = old_output {
         Rectangle::new(
@@ -838,7 +846,10 @@ pub(super) fn migrate_window_geometry(
     } else {
         geometry
     };
-    clamp_window_geometry(migrated, destination)
+    (
+        clamp_window_geometry(migrated, destination),
+        Some(destination_id),
+    )
 }
 
 pub(super) fn logical_bounds(

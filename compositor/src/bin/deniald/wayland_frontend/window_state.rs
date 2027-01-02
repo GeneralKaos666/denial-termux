@@ -732,6 +732,7 @@ impl WaylandFrontend {
             record.pending_client_sized_placement = Some(PendingClientSizedPlacement {
                 requested_location: output_geometry.loc,
                 output_id,
+                initial: false,
                 position: Some((1.0, 1.0)),
                 margin: super::window_rules::PIP_MARGIN,
             });
@@ -778,11 +779,12 @@ impl WaylandFrontend {
         let (output_id, output_geometry) = (output.id, output.logical_geometry);
         if let Some(record) = self.ensure_window_record_for_surface(&object_id) {
             record.pending_auxiliary_toplevel_placement = None;
-            if record.pending_client_sized_placement.is_none() {
+            if !record.restored_position {
                 record.restored_position = true;
                 record.pending_client_sized_placement = Some(PendingClientSizedPlacement {
                     requested_location: output_geometry.loc,
                     output_id,
+                    initial: false,
                     position: Some((1.0, 1.0)),
                     margin: super::window_rules::PIP_MARGIN,
                 });
@@ -883,6 +885,7 @@ impl WaylandFrontend {
             record.pending_client_sized_placement = Some(PendingClientSizedPlacement {
                 requested_location: restored.geometry.loc,
                 output_id,
+                initial: false,
                 position: None,
                 margin: 0,
             });
@@ -952,6 +955,7 @@ impl WaylandFrontend {
         record.pending_client_sized_placement = Some(PendingClientSizedPlacement {
             requested_location,
             output_id,
+            initial: true,
             position: None,
             margin: 0,
         });
@@ -977,6 +981,7 @@ impl WaylandFrontend {
         record.pending_client_sized_placement = Some(PendingClientSizedPlacement {
             requested_location: geometry.loc,
             output_id,
+            initial: false,
             position: None,
             margin: 0,
         });
@@ -992,7 +997,7 @@ impl WaylandFrontend {
         let pending = self
             .window_record_for_surface(&object_id)?
             .pending_client_sized_placement?;
-        if !self.window_participates_in_client_sized_placement(window) {
+        if pending.initial && !self.window_participates_in_client_sized_placement(window) {
             self.window_record_for_surface_mut(&object_id)?
                 .pending_client_sized_placement = None;
             return None;
@@ -1001,10 +1006,7 @@ impl WaylandFrontend {
         if committed.size.w <= 0 || committed.size.h <= 0 {
             return None;
         }
-        let output_index = self
-            .outputs
-            .iter()
-            .position(|output| output.id == pending.output_id);
+        let output_index = self.pending_placement_output_index(pending.output_id);
         let output = output_index.map(|index| &self.outputs[index]);
         let output_geometry = output
             .map(|output| output.logical_geometry)
@@ -1115,10 +1117,7 @@ impl WaylandFrontend {
             return None;
         }
 
-        let output_index = self
-            .outputs
-            .iter()
-            .position(|output| output.id == pending.output_id);
+        let output_index = self.pending_placement_output_index(pending.output_id);
         let output_geometry = output_index
             .map(|index| self.outputs[index].logical_geometry)
             .or_else(|| self.fallback_output_geometry())?;
@@ -1264,11 +1263,15 @@ impl WaylandFrontend {
         &self,
         window: &Window,
         geometry: Rectangle<i32, Logical>,
+        output_id: Option<OutputId>,
     ) -> Rectangle<i32, Logical> {
         if !self.window_can_fit_content_bounds(window) {
             return geometry;
         }
-        let Some(output_index) = self.output_index_for_geometry(geometry) else {
+        let output_index = output_id
+            .and_then(|id| self.outputs.iter().position(|output| output.id == id))
+            .or_else(|| self.output_index_for_geometry(geometry));
+        let Some(output_index) = output_index else {
             return geometry;
         };
         let Some(bounds) = self.window_content_bounds_size(window, output_index) else {
@@ -1279,6 +1282,16 @@ impl WaylandFrontend {
             .map(|managed| managed.facts().minimum_size)
             .unwrap_or_default();
         fit_window_geometry(geometry, bounds, minimum, output)
+    }
+
+    fn pending_placement_output_index(&self, output_id: OutputId) -> Option<usize> {
+        self.outputs
+            .iter()
+            .position(|output| output.id == output_id)
+            .or_else(|| {
+                self.fallback_output()
+                    .and_then(|output| self.outputs.iter().position(|entry| entry.id == output.id))
+            })
     }
 
     /// Whether the initial auxiliary placement owns this window instead of the

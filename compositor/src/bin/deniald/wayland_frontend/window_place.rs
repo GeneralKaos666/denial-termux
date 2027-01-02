@@ -389,12 +389,11 @@ impl WaylandFrontend {
             {
                 continue;
             }
-            let (share, margins) = match shell {
-                ShellWindowPresentation::Maximized { .. } => (
-                    AreaShare::from_fractions(0.0, 0.0, 1.0, 1.0),
-                    self.maximized_frame_for(&window),
-                ),
-                ShellWindowPresentation::Area { share, .. } => (share, self.frame_for(&window)),
+            let (share, maximized_frames) = match shell {
+                ShellWindowPresentation::Maximized { .. } => {
+                    (AreaShare::from_fractions(0.0, 0.0, 1.0, 1.0), true)
+                }
+                ShellWindowPresentation::Area { share, .. } => (share, share.is_whole()),
                 // Fullscreen is the output itself, which a topology change
                 // already reconciles.
                 ShellWindowPresentation::Fullscreen { .. } => continue,
@@ -403,6 +402,7 @@ impl WaylandFrontend {
             let Some((work_area, _)) = self.place_output(None, current) else {
                 continue;
             };
+            let margins = self.frame_at(&window, work_area, maximized_frames);
             let target = shell_content_geometry(share.of(work_area), margins);
             if target == current {
                 continue;

@@ -871,6 +871,9 @@ fn initial_xdg_placement_policy(
 struct PendingClientSizedPlacement {
     requested_location: Point<i32, Logical>,
     output_id: OutputId,
+    /// Placeholder created when the toplevel maps; auxiliary or transient
+    /// placement policy may replace it before its first client size.
+    initial: bool,
     /// Where a window rule or PiP default puts it instead, from -1 to 1 across the work area.
     position: Option<(f64, f64)>,
     /// Logical inset inside the work area when aligning with `position`.

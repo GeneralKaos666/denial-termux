@@ -203,6 +203,7 @@ impl WaylandFrontend {
             record.pending_client_sized_placement = Some(PendingClientSizedPlacement {
                 requested_location: geometry.loc,
                 output_id,
+                initial: false,
                 position: Some(rule.position.unwrap_or_default()),
                 margin: 0,
             });
